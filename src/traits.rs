@@ -1,0 +1,142 @@
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+
+use crate::error::VoxResult;
+
+/// A transcribed word with timestamps (seconds).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TranscriptWord {
+    pub word: String,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// Result of a batch transcription request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptionResult {
+    pub text: String,
+    pub language: Option<String>,
+    pub duration_secs: f32,
+    pub words: Vec<TranscriptWord>,
+}
+
+/// Request options for batch or streaming STT.
+#[derive(Debug, Clone, Default)]
+pub struct TranscribeOptions {
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// Live streaming STT event emitted as audio chunks are pushed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SttStreamEvent {
+    Partial(String),
+    Final {
+        text: String,
+        words: Vec<TranscriptWord>,
+    },
+    EndOfUtterance {
+        at_secs: f32,
+        probability: f32,
+    },
+}
+
+/// Stateful per-connection streaming STT session.
+pub trait SttStream: Send {
+    /// Push 16 kHz mono f32 samples in `[-1.0, 1.0]`.
+    fn push(&mut self, samples_16k: &[f32]) -> VoxResult<Vec<SttStreamEvent>>;
+
+    /// Flush any pending partial words at end-of-turn or disconnect.
+    fn finish(&mut self) -> VoxResult<Vec<SttStreamEvent>>;
+}
+
+/// Speech-to-Text engine boundary.
+#[async_trait]
+pub trait SttEngine: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn supported_languages(&self) -> Vec<String>;
+
+    /// Transcribe a complete 16 kHz mono f32 audio buffer.
+    async fn transcribe(
+        &self,
+        samples_16k: Vec<f32>,
+        opts: TranscribeOptions,
+    ) -> VoxResult<TranscriptionResult>;
+
+    /// Create a live streaming STT session if supported by this engine.
+    fn create_stream(&self, _opts: &TranscribeOptions) -> VoxResult<Option<Box<dyn SttStream>>> {
+        Ok(None)
+    }
+}
+
+/// Request options for TTS synthesis.
+#[derive(Debug, Clone)]
+pub struct SynthesizeRequest {
+    pub text: String,
+    pub voice: Option<String>,
+    pub language: Option<String>,
+    pub speed: f32,
+}
+
+impl Default for SynthesizeRequest {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            voice: None,
+            language: None,
+            speed: 1.0,
+        }
+    }
+}
+
+/// A chunk of synthesized mono PCM audio (f32 in `[-1.0, 1.0]`).
+#[derive(Debug, Clone)]
+pub struct AudioChunk {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+pub type AudioChunkStream = Pin<Box<dyn Stream<Item = VoxResult<AudioChunk>> + Send>>;
+
+/// Text-to-Speech engine boundary.
+#[async_trait]
+pub trait TtsEngine: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn sample_rate(&self) -> u32;
+
+    fn voices(&self) -> Vec<String>;
+
+    /// Stream synthesized audio chunks (typically sentence-by-sentence for low TTFA).
+    async fn synthesize_stream(&self, req: SynthesizeRequest) -> VoxResult<AudioChunkStream>;
+}
+
+/// Turn-detection decision returned by `TurnDetector`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnAssessment {
+    /// Instantaneous speech probability from VAD in `[0.0, 1.0]`.
+    pub speech_prob: f32,
+    /// Optional semantic end-of-turn probability in `[0.0, 1.0]` when evaluated at a pause.
+    pub eot_prob: Option<f32>,
+}
+
+/// Per-connection stateful VAD + semantic turn detector.
+pub trait TurnDetectorSession: Send {
+    /// Feed 16 kHz mono f32 audio (typically 32 ms / 512 samples) and get speech probability.
+    fn process_vad(&mut self, samples_16k: &[f32]) -> VoxResult<f32>;
+
+    /// Evaluate semantic end-of-turn probability over recent utterance audio (16 kHz mono f32).
+    fn evaluate_eot(&mut self, utterance_16k: &[f32]) -> VoxResult<Option<f32>>;
+
+    /// Reset internal VAD/turn state after turn commit or clear.
+    fn reset(&mut self);
+}
+
+/// Factory for per-connection turn detector sessions.
+pub trait TurnDetector: Send + Sync {
+    fn create_session(&self) -> VoxResult<Box<dyn TurnDetectorSession>>;
+}

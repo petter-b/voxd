@@ -1,0 +1,9 @@
+/target
+Cargo.lock.bak
+*.wav
+*.pcm
+*.onnx
+*.tzf
+*.tzf.gz
+.DS_Store
+.env

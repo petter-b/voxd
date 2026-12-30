@@ -1,0 +1,67 @@
+# Example voxd configuration.
+# Point voxd at this file with: voxd --config /etc/voxd/config.toml
+# Or set VOXD_CONFIG=/etc/voxd/config.toml and VOXD_API_KEY=<bearer-token>.
+
+[server]
+bind = "0.0.0.0:8000"
+# Maximum request body size for /v1/audio/transcriptions (bytes). Default: 25 MiB.
+max_body_bytes = 26214400
+
+[threading]
+# Match intra_op_threads to container CPU limit; keep inter_op_threads = 1 on 2-4 core CPUs.
+intra_op_threads = 4
+inter_op_threads = 1
+tinyasr_threads = 4
+
+[realtime]
+default_stt_model = "stt-default"
+default_tts_model = "tts-default"
+default_tts_voice = "af_heart"
+vad_threshold = 0.5
+eot_threshold = 0.5
+silence_ms = 600
+
+# Optional semantic turn detector (Silero VAD + Smart Turn ONNX).
+# [turn_detector]
+# silero_vad_path = "/models/tinyasr/silero_vad.onnx.gz"
+# smart_turn_onnx_path = "/models/smart-turn/smart-turn-v3.2-cpu.onnx"
+
+# --- STT model aliases ---
+[[stt]]
+alias = "stt-default"
+kind = "tinyasr"
+vad_path = "/models/tinyasr/silero_vad.onnx.gz"
+lid_path = "/models/tinyasr/tinylid.bin.gz"
+default_language = "en"
+beam = 4
+packs = [
+  "/models/tinyasr/en-es-it-pt.tzf.gz",
+  "/models/tinyasr/nl-sv-no-da-is-af.tzf.gz",
+]
+
+# Example out-of-process upstream STT alias (e.g. Parakeet or Whisper container)
+# [[stt]]
+# alias = "stt-accurate"
+# kind = "openai_http"
+# base_url = "http://parakeet.speech.svc.cluster.local:8001"
+# upstream_model = "nvidia/parakeet-tdt-0.6b-v3"
+# api_key_env = "UPSTREAM_STT_API_KEY"
+
+# --- TTS model aliases ---
+[[tts]]
+alias = "tts-default"
+kind = "kokoro"
+model_path = "/models/kokoro/model_quantized.onnx"
+tokenizer_path = "/models/kokoro/tokenizer.json"
+voices_dir = "/models/kokoro/voices"
+default_voice = "af_heart"
+espeak_bin = "espeak-ng"
+
+[[tts]]
+alias = "tts-sv"
+kind = "supertonic"
+onnx_dir = "/models/supertonic-3/onnx"
+voices_dir = "/models/supertonic-3/voice_styles"
+default_voice = "F1"
+default_language = "sv"
+total_steps = 8
