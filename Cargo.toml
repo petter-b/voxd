@@ -1,0 +1,77 @@
+[package]
+name = "voxd"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Low-latency, model-swappable Rust speech server (OpenAI Audio REST + Realtime WebSocket)"
+repository = "https://github.com/petter-b/voxd"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["multipart", "ws"] }
+base64 = "0.22"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1.1"
+futures-util = "0.3"
+hound = "3.5"
+ndarray = "0.16"
+num-traits = "0.2"
+tempfile = "3"
+tokio-util = { version = "0.7", features = ["io"] }
+ort = { version = "=2.0.0-rc.10", features = ["ndarray"] }
+rand = "0.9"
+rand_distr = "0.5"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+subtle = "2.6"
+thiserror = "2.0"
+tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
+tokio = { version = "1.44", features = ["full"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
+uuid = { version = "1.16", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio-tungstenite = "0.26"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Explicit restriction lints (selected intentionally; never enable the full restriction group)
+dbg_macro = "deny"
+exit = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+let_underscore_must_use = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_in_result = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+

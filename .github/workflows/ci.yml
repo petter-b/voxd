@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: quality-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install FFmpeg for codec tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Provision Rust from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Provision pinned repo-local tools
+        run: ./scripts/install-tools.sh
+      - name: Run unified quality gates
+        run: ./scripts/check
