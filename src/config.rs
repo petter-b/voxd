@@ -20,6 +20,10 @@ pub struct Config {
 }
 
 impl Config {
+    /// Load and parse a TOML configuration file from disk.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or fails TOML deserialization.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let raw = std::fs::read_to_string(path.as_ref())
             .with_context(|| format!("failed to read config {}", path.as_ref().display()))?;

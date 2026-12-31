@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use axum::Json;
 use axum::body::Body;
+use axum::extract::multipart::Field;
 use axum::extract::{Multipart, State};
 use axum::http::header::{CONTENT_TYPE, TRANSFER_ENCODING};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -12,7 +15,9 @@ use crate::audio::{decode_audio_to_16k_mono, encode_wav_pcm16, f32_to_pcm16le_by
 use crate::error::{VoxError, VoxResult};
 use crate::registry::ModelDescriptor;
 use crate::server::AppState;
-use crate::traits::{SynthesizeRequest, TranscribeOptions, TranscriptWord};
+use crate::traits::{
+    SynthesizeRequest, TranscribeOptions, TranscriptWord, TranscriptionResult, TtsEngine,
+};
 
 pub async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
@@ -59,77 +64,117 @@ struct TranscriptionVerboseResponse {
     words: Vec<TranscriptWord>,
 }
 
+struct TranscriptionForm {
+    audio_bytes: Option<Vec<u8>>,
+    model_alias: Option<String>,
+    language: Option<String>,
+    prompt: Option<String>,
+    response_format: String,
+}
+
+impl Default for TranscriptionForm {
+    fn default() -> Self {
+        Self {
+            audio_bytes: None,
+            model_alias: None,
+            language: None,
+            prompt: None,
+            response_format: "json".to_string(),
+        }
+    }
+}
+
+/// Handle `POST /v1/audio/transcriptions` multipart uploads.
+///
+/// # Errors
+/// Returns [`VoxError::BadRequest`] on invalid form/audio or [`VoxError::NotFound`] on unknown alias.
 pub async fn transcriptions(
     State(state): State<AppState>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> VoxResult<Response> {
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut model_alias: Option<String> = None;
-    let mut language: Option<String> = None;
-    let mut prompt: Option<String> = None;
-    let mut response_format = "json".to_string();
+    let form = parse_transcription_form(multipart).await?;
+    let bytes = form
+        .audio_bytes
+        .ok_or_else(|| VoxError::BadRequest("missing required multipart field 'file'".into()))?;
+    let alias = form
+        .model_alias
+        .unwrap_or_else(|| state.realtime.default_stt_model.clone());
+    let engine = state.registry.get_stt(&alias)?;
+    let samples_16k = decode_audio_to_16k_mono(&bytes)?;
 
+    let res = engine
+        .transcribe(
+            samples_16k,
+            TranscribeOptions {
+                language: form.language,
+                prompt: form.prompt,
+            },
+        )
+        .await?;
+
+    format_transcription_response(res, &form.response_format)
+}
+
+async fn parse_transcription_form(mut multipart: Multipart) -> VoxResult<TranscriptionForm> {
+    let mut form = TranscriptionForm::default();
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| VoxError::BadRequest(format!("multipart error: {e}")))?
     {
-        let name = field.name().unwrap_or_default().to_string();
-        match name.as_str() {
-            "file" => {
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| VoxError::BadRequest(format!("failed reading file field: {e}")))?;
-                audio_bytes = Some(data.to_vec());
-            }
-            "model" => {
-                model_alias = Some(
-                    field
-                        .text()
-                        .await
-                        .map_err(|e| VoxError::BadRequest(format!("invalid model field: {e}")))?,
-                );
-            }
-            "language" => {
-                let val = field
-                    .text()
-                    .await
-                    .map_err(|e| VoxError::BadRequest(format!("invalid language field: {e}")))?;
-                if !val.trim().is_empty() {
-                    language = Some(val.trim().to_string());
-                }
-            }
-            "prompt" => {
-                let val = field
-                    .text()
-                    .await
-                    .map_err(|e| VoxError::BadRequest(format!("invalid prompt field: {e}")))?;
-                if !val.trim().is_empty() {
-                    prompt = Some(val);
-                }
-            }
-            "response_format" => {
-                response_format = field
-                    .text()
-                    .await
-                    .map_err(|e| VoxError::BadRequest(format!("invalid response_format: {e}")))?;
-            }
-            _ => {}
-        }
+        apply_multipart_field(&mut form, field).await?;
     }
+    Ok(form)
+}
 
-    let bytes = audio_bytes
-        .ok_or_else(|| VoxError::BadRequest("missing required multipart field 'file'".into()))?;
-    let alias = model_alias.unwrap_or_else(|| state.realtime.default_stt_model.clone());
-    let engine = state.registry.get_stt(&alias)?;
-    let samples_16k = decode_audio_to_16k_mono(&bytes)?;
+async fn apply_multipart_field(form: &mut TranscriptionForm, field: Field<'_>) -> VoxResult<()> {
+    let name = field.name().unwrap_or_default().to_string();
+    if name == "file" {
+        form.audio_bytes = Some(read_bytes_field(field).await?);
+        return Ok(());
+    }
+    if matches!(
+        name.as_str(),
+        "model" | "language" | "prompt" | "response_format"
+    ) {
+        let val = read_text_field(field, &name).await?;
+        apply_text_field(form, &name, val);
+    }
+    Ok(())
+}
 
-    let res = engine
-        .transcribe(samples_16k, TranscribeOptions { language, prompt })
-        .await?;
+fn apply_text_field(form: &mut TranscriptionForm, name: &str, val: String) {
+    match name {
+        "model" => form.model_alias = Some(val),
+        "language" => {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                form.language = Some(trimmed.to_string());
+            }
+        }
+        "prompt" if !val.trim().is_empty() => form.prompt = Some(val),
+        "response_format" => form.response_format = val,
+        _ => {}
+    }
+}
 
-    match response_format.as_str() {
+async fn read_bytes_field(field: Field<'_>) -> VoxResult<Vec<u8>> {
+    let data = field
+        .bytes()
+        .await
+        .map_err(|e| VoxError::BadRequest(format!("failed reading file field: {e}")))?;
+    Ok(data.to_vec())
+}
+
+async fn read_text_field(field: Field<'_>, label: &str) -> VoxResult<String> {
+    field
+        .text()
+        .await
+        .map_err(|e| VoxError::BadRequest(format!("invalid {label} field: {e}")))
+}
+
+fn format_transcription_response(res: TranscriptionResult, format: &str) -> VoxResult<Response> {
+    match format {
         "text" => Ok((
             StatusCode::OK,
             [(CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -173,6 +218,10 @@ fn default_speed() -> f32 {
     1.0
 }
 
+/// Handle `POST /v1/audio/speech` for streaming PCM16 or WAV synthesis.
+///
+/// # Errors
+/// Returns [`VoxError::BadRequest`] on invalid parameters or [`VoxError::NotFound`] on unknown alias.
 pub async fn speech(
     State(state): State<AppState>,
     Json(req): Json<SpeechRequest>,
@@ -187,7 +236,6 @@ pub async fn speech(
     }
 
     let engine = state.registry.get_tts(&req.model)?;
-    let sample_rate = engine.sample_rate();
     let synth_req = SynthesizeRequest {
         text: req.input,
         voice: req.voice,
@@ -196,46 +244,57 @@ pub async fn speech(
     };
 
     match req.response_format.as_str() {
-        "pcm" => {
-            let chunk_stream = engine.synthesize_stream(synth_req).await?;
-            let byte_stream = chunk_stream.map(|item| {
-                item.map(|chunk| Bytes::from(f32_to_pcm16le_bytes(&chunk.samples)))
-                    .map_err(std::io::Error::other)
-            });
-
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("audio/pcm"));
-            headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-            headers.insert(
-                HeaderName::from_static("x-audio-sample-rate"),
-                HeaderValue::from_str(&sample_rate.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("24000")),
-            );
-            headers.insert(
-                HeaderName::from_static("x-audio-channels"),
-                HeaderValue::from_static("1"),
-            );
-            headers.insert(
-                HeaderName::from_static("x-audio-format"),
-                HeaderValue::from_static("s16le"),
-            );
-
-            Ok((StatusCode::OK, headers, Body::from_stream(byte_stream)).into_response())
-        }
-        "wav" => {
-            let mut chunk_stream = engine.synthesize_stream(synth_req).await?;
-            let mut all_samples = Vec::new();
-            let mut sr = sample_rate;
-            while let Some(chunk) = chunk_stream.next().await {
-                let c = chunk?;
-                sr = c.sample_rate;
-                all_samples.extend_from_slice(&c.samples);
-            }
-            let wav_bytes = encode_wav_pcm16(&all_samples, sr)?;
-            Ok((StatusCode::OK, [(CONTENT_TYPE, "audio/wav")], wav_bytes).into_response())
-        }
+        "pcm" => stream_pcm_response(engine, synth_req).await,
+        "wav" => render_wav_response(engine, synth_req).await,
         other => Err(VoxError::BadRequest(format!(
             "unsupported response_format '{other}' (expected pcm or wav)"
         ))),
     }
+}
+
+async fn stream_pcm_response(
+    engine: Arc<dyn TtsEngine>,
+    synth_req: SynthesizeRequest,
+) -> VoxResult<Response> {
+    let sample_rate = engine.sample_rate();
+    let chunk_stream = engine.synthesize_stream(synth_req).await?;
+    let byte_stream = chunk_stream.map(|item| {
+        item.map(|chunk| Bytes::from(f32_to_pcm16le_bytes(&chunk.samples)))
+            .map_err(std::io::Error::other)
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("audio/pcm"));
+    headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    headers.insert(
+        HeaderName::from_static("x-audio-sample-rate"),
+        HeaderValue::from_str(&sample_rate.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("24000")),
+    );
+    headers.insert(
+        HeaderName::from_static("x-audio-channels"),
+        HeaderValue::from_static("1"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-audio-format"),
+        HeaderValue::from_static("s16le"),
+    );
+
+    Ok((StatusCode::OK, headers, Body::from_stream(byte_stream)).into_response())
+}
+
+async fn render_wav_response(
+    engine: Arc<dyn TtsEngine>,
+    synth_req: SynthesizeRequest,
+) -> VoxResult<Response> {
+    let mut sr = engine.sample_rate();
+    let mut chunk_stream = engine.synthesize_stream(synth_req).await?;
+    let mut all_samples = Vec::new();
+    while let Some(chunk) = chunk_stream.next().await {
+        let c = chunk?;
+        sr = c.sample_rate;
+        all_samples.extend_from_slice(&c.samples);
+    }
+    let wav_bytes = encode_wav_pcm16(&all_samples, sr)?;
+    Ok((StatusCode::OK, [(CONTENT_TYPE, "audio/wav")], wav_bytes).into_response())
 }

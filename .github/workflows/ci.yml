@@ -10,17 +10,21 @@ env:
 
 jobs:
   check:
-    name: fmt, clippy, test
+    name: quality-gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.94.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --all-targets
+      - name: Cache repo-local quality-gate tools
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: voxd-tools-${{ runner.os }}-${{ runner.arch }}-deslop-0.3.0-rca-50f61cd7
+      - name: Provision pinned repo-local tools
+        run: ./scripts/install-tools.sh
+      - name: Run unified quality gates
+        run: ./scripts/check

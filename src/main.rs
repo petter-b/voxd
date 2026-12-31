@@ -8,12 +8,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use voxd::auth::AuthConfig;
-use voxd::config::{Config, SttModelConfig, TtsModelConfig};
-use voxd::engines::kokoro::KokoroOnnxEngine;
-use voxd::engines::supertonic::SupertonicOnnxEngine;
-use voxd::engines::tinyasr::TinyAsrEngine;
-use voxd::engines::turn::HybridTurnDetector;
-use voxd::engines::upstream::OpenAiHttpUpstream;
+use voxd::config::Config;
 use voxd::registry::EngineRegistry;
 use voxd::server::{AppState, build_router};
 
@@ -52,11 +47,11 @@ async fn main() -> Result<()> {
         .parse()
         .with_context(|| format!("invalid bind address '{bind_str}'"))?;
 
-    let registry = load_registry(&cfg)?;
-    let auth = AuthConfig {
-        bearer_token: cli.api_key.filter(|k| !k.is_empty()),
-    };
-    if auth.bearer_token.is_none() {
+    let registry = EngineRegistry::from_config(&cfg)?;
+    let auth = cli
+        .api_key
+        .map_or_else(AuthConfig::disabled, AuthConfig::with_bearer_token);
+    if !auth.is_enabled() {
         warn!("VOXD_API_KEY is unset; API endpoints are running without bearer authentication");
     }
 
@@ -79,121 +74,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn load_registry(cfg: &Config) -> Result<EngineRegistry> {
-    let mut registry = EngineRegistry::new();
-
-    if let Some(td) = &cfg.turn_detector {
-        let detector = HybridTurnDetector::load(
-            &td.silero_vad_path,
-            td.smart_turn_onnx_path.as_deref(),
-            &cfg.threading,
-        )?;
-        registry.set_turn_detector(Arc::new(detector));
-    }
-
-    for stt in &cfg.stt {
-        match stt {
-            SttModelConfig::Tinyasr {
-                alias,
-                vad_path,
-                lid_path,
-                default_language,
-                beam,
-                packs,
-            } => {
-                let engine = TinyAsrEngine::load(
-                    alias.clone(),
-                    packs,
-                    vad_path,
-                    lid_path.as_ref(),
-                    default_language.clone(),
-                    *beam,
-                    cfg.threading.tinyasr_threads,
-                )?;
-                registry.register_stt(alias.clone(), Arc::new(engine));
-            }
-            SttModelConfig::OpenaiHttp {
-                alias,
-                base_url,
-                upstream_model,
-                api_key_env,
-            } => {
-                let api_key = api_key_env.as_ref().and_then(|k| std::env::var(k).ok());
-                let engine = OpenAiHttpUpstream::new(
-                    alias.clone(),
-                    base_url.clone(),
-                    upstream_model.clone(),
-                    api_key,
-                    16_000,
-                );
-                registry.register_stt(alias.clone(), Arc::new(engine));
-            }
-        }
-    }
-
-    for tts in &cfg.tts {
-        match tts {
-            TtsModelConfig::Kokoro {
-                alias,
-                model_path,
-                tokenizer_path,
-                voices_dir,
-                default_voice,
-                espeak_bin,
-            } => {
-                let engine = KokoroOnnxEngine::load(
-                    alias.clone(),
-                    model_path,
-                    tokenizer_path,
-                    voices_dir,
-                    default_voice.clone(),
-                    espeak_bin.clone(),
-                    &cfg.threading,
-                )?;
-                registry.register_tts(alias.clone(), Arc::new(engine));
-            }
-            TtsModelConfig::Supertonic {
-                alias,
-                onnx_dir,
-                voices_dir,
-                default_voice,
-                default_language,
-                total_steps,
-            } => {
-                let engine = SupertonicOnnxEngine::load(
-                    alias.clone(),
-                    onnx_dir,
-                    voices_dir,
-                    default_voice.clone(),
-                    default_language.clone(),
-                    *total_steps,
-                    &cfg.threading,
-                )?;
-                registry.register_tts(alias.clone(), Arc::new(engine));
-            }
-            TtsModelConfig::OpenaiHttp {
-                alias,
-                base_url,
-                upstream_model,
-                api_key_env,
-                sample_rate,
-            } => {
-                let api_key = api_key_env.as_ref().and_then(|k| std::env::var(k).ok());
-                let engine = OpenAiHttpUpstream::new(
-                    alias.clone(),
-                    base_url.clone(),
-                    upstream_model.clone(),
-                    api_key,
-                    *sample_rate,
-                );
-                registry.register_tts(alias.clone(), Arc::new(engine));
-            }
-        }
-    }
-
-    Ok(registry)
-}
-
 fn init_tracing(json: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     if json {
@@ -208,7 +88,9 @@ fn init_tracing(json: bool) {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!("failed installing Ctrl+C handler: {e}");
+        }
     };
     #[cfg(unix)]
     let terminate = async {
@@ -222,8 +104,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        () = ctrl_c => {},
+        () = terminate => {},
     }
     info!("received shutdown signal, draining connections");
 }

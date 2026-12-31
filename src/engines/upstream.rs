@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -25,9 +26,10 @@ pub struct OpenAiHttpUpstream {
 }
 
 impl OpenAiHttpUpstream {
+    #[must_use]
     pub fn new(
         alias: String,
-        base_url: String,
+        base_url: &str,
         upstream_model: String,
         api_key: Option<String>,
         sample_rate: u32,
@@ -65,23 +67,8 @@ impl SttEngine for OpenAiHttpUpstream {
         samples_16k: Vec<f32>,
         opts: TranscribeOptions,
     ) -> VoxResult<TranscriptionResult> {
-        let duration_secs = samples_16k.len() as f32 / 16_000.0;
-        let wav = encode_wav_pcm16(&samples_16k, 16_000)?;
-        let part = Part::bytes(wav)
-            .file_name("audio.wav")
-            .mime_str("audio/wav")
-            .map_err(|e| VoxError::Internal(format!("multipart mime error: {e}")))?;
-
-        let mut form = Form::new()
-            .part("file", part)
-            .text("model", self.upstream_model.clone())
-            .text("response_format", "json");
-        if let Some(lang) = opts.language {
-            form = form.text("language", lang);
-        }
-        if let Some(prompt) = opts.prompt {
-            form = form.text("prompt", prompt);
-        }
+        let duration_secs = sample_count_to_secs(samples_16k.len(), 16_000);
+        let form = build_stt_form(&samples_16k, &self.upstream_model, opts)?;
 
         let url = format!("{}/v1/audio/transcriptions", self.base_url);
         let mut req = self.client.post(&url).multipart(form);
@@ -112,6 +99,30 @@ impl SttEngine for OpenAiHttpUpstream {
             words: Vec::new(),
         })
     }
+}
+
+fn build_stt_form(
+    samples_16k: &[f32],
+    upstream_model: &str,
+    opts: TranscribeOptions,
+) -> VoxResult<Form> {
+    let wav = encode_wav_pcm16(samples_16k, 16_000)?;
+    let part = Part::bytes(wav)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| VoxError::Internal(format!("multipart mime error: {e}")))?;
+
+    let mut form = Form::new()
+        .part("file", part)
+        .text("model", upstream_model.to_string())
+        .text("response_format", "json");
+    if let Some(lang) = opts.language {
+        form = form.text("language", lang);
+    }
+    if let Some(prompt) = opts.prompt {
+        form = form.text("prompt", prompt);
+    }
+    Ok(form)
 }
 
 #[async_trait]
@@ -163,46 +174,68 @@ impl TtsEngine for OpenAiHttpUpstream {
             .unwrap_or(self.sample_rate);
 
         let (tx, rx) = mpsc::channel::<VoxResult<AudioChunk>>(8);
-        let mut byte_stream = resp.bytes_stream();
-        tokio::spawn(async move {
-            let mut leftover: Option<u8> = None;
-            while let Some(item) = byte_stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        let mut buf = Vec::with_capacity(chunk.len() + 1);
-                        if let Some(b) = leftover.take() {
-                            buf.push(b);
-                        }
-                        buf.extend_from_slice(&chunk);
-                        if buf.len() % 2 == 1 {
-                            leftover = buf.pop();
-                        }
-                        if !buf.is_empty() {
-                            let samples = pcm16le_bytes_to_f32(&buf);
-                            if tx
-                                .send(Ok(AudioChunk {
-                                    samples,
-                                    sample_rate,
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(VoxError::Upstream(format!(
-                                "upstream TTS stream error: {e}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-            }
-        });
+        let byte_stream = resp.bytes_stream();
+        tokio::spawn(pump_pcm_stream(byte_stream, sample_rate, tx));
 
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
+}
+
+async fn pump_pcm_stream<S>(
+    mut byte_stream: S,
+    sample_rate: u32,
+    tx: mpsc::Sender<VoxResult<AudioChunk>>,
+) where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    let mut leftover: Option<u8> = None;
+    while let Some(item) = byte_stream.next().await {
+        match item {
+            Ok(chunk) => {
+                if !forward_pcm_bytes(&chunk, &mut leftover, sample_rate, &tx).await {
+                    return;
+                }
+            }
+            Err(e) => {
+                drop(
+                    tx.send(Err(VoxError::Upstream(format!(
+                        "upstream TTS stream error: {e}"
+                    ))))
+                    .await,
+                );
+                return;
+            }
+        }
+    }
+}
+
+async fn forward_pcm_bytes(
+    chunk: &[u8],
+    leftover: &mut Option<u8>,
+    sample_rate: u32,
+    tx: &mpsc::Sender<VoxResult<AudioChunk>>,
+) -> bool {
+    let mut buf = Vec::with_capacity(chunk.len() + 1);
+    if let Some(b) = leftover.take() {
+        buf.push(b);
+    }
+    buf.extend_from_slice(chunk);
+    if buf.len() % 2 == 1 {
+        *leftover = buf.pop();
+    }
+    if buf.is_empty() {
+        return true;
+    }
+    let samples = pcm16le_bytes_to_f32(&buf);
+    tx.send(Ok(AudioChunk {
+        samples,
+        sample_rate,
+    }))
+    .await
+    .is_ok()
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn sample_count_to_secs(samples: usize, sample_rate: u32) -> f32 {
+    (samples as f64 / f64::from(sample_rate.max(1))) as f32
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -61,7 +62,7 @@ impl SttStream for MockSttStream {
 
 #[async_trait]
 impl SttEngine for MockStt {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "stt-default"
     }
 
@@ -83,7 +84,8 @@ impl SttEngine for MockStt {
         Ok(TranscriptionResult {
             text,
             language: Some(lang),
-            duration_secs: samples_16k.len() as f32 / 16_000.0,
+            duration_secs: f32::from(u16::try_from(samples_16k.len()).unwrap_or(u16::MAX))
+                / 16_000.0,
             words: vec![TranscriptWord {
                 word: "hello".to_string(),
                 start: 0.0,
@@ -120,18 +122,20 @@ impl TtsEngine for MockTts {
         let sr = self.sample_rate;
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
-            let _ = tx
-                .send(Ok(AudioChunk {
+            drop(
+                tx.send(Ok(AudioChunk {
                     samples: vec![0.25; 480],
                     sample_rate: sr,
                 }))
-                .await;
-            let _ = tx
-                .send(Ok(AudioChunk {
+                .await,
+            );
+            drop(
+                tx.send(Ok(AudioChunk {
                     samples: vec![-0.25; 480],
                     sample_rate: sr,
                 }))
-                .await;
+                .await,
+            );
         });
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
@@ -161,23 +165,26 @@ impl TurnDetectorSession for MockTurnSession {
 }
 
 fn test_state() -> AppState {
-    let mut reg = EngineRegistry::new();
-    reg.register_stt("stt-default", Arc::new(MockStt));
-    reg.register_tts(
-        "tts-default",
+    let mut stt: BTreeMap<String, Arc<dyn SttEngine>> = BTreeMap::new();
+    stt.insert("stt-default".to_string(), Arc::new(MockStt));
+
+    let mut tts: BTreeMap<String, Arc<dyn TtsEngine>> = BTreeMap::new();
+    tts.insert(
+        "tts-default".to_string(),
         Arc::new(MockTts {
             alias: "tts-default",
             sample_rate: 24_000,
         }),
     );
-    reg.register_tts(
-        "tts-sv",
+    tts.insert(
+        "tts-sv".to_string(),
         Arc::new(MockTts {
             alias: "tts-sv",
             sample_rate: 44_100,
         }),
     );
-    reg.set_turn_detector(Arc::new(MockTurnDetector));
+
+    let reg = EngineRegistry::from_parts(stt, tts, Some(Arc::new(MockTurnDetector)));
 
     AppState {
         registry: Arc::new(reg),
@@ -192,9 +199,7 @@ fn test_state() -> AppState {
 async fn health_auth_and_models_contract() {
     let app = build_router(
         test_state(),
-        AuthConfig {
-            bearer_token: Some("test-secret".to_string()),
-        },
+        AuthConfig::with_bearer_token("test-secret"),
         10 * 1024 * 1024,
     );
 
@@ -341,7 +346,7 @@ async fn realtime_ws_vad_eot_and_tts_stream() {
     let app = build_router(test_state(), AuthConfig::default(), 10 * 1024 * 1024);
 
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        drop(axum::serve(listener, app).await);
     });
 
     let url = format!("ws://{addr}/v1/realtime");
@@ -439,12 +444,12 @@ async fn openai_http_upstream_proxy_works_end_to_end() {
     let app = build_router(test_state(), AuthConfig::default(), 10 * 1024 * 1024);
 
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        drop(axum::serve(listener, app).await);
     });
 
     let upstream = OpenAiHttpUpstream::new(
         "stt-accurate".to_string(),
-        format!("http://{addr}"),
+        &format!("http://{addr}"),
         "stt-default".to_string(),
         None,
         24_000,
@@ -457,7 +462,7 @@ async fn openai_http_upstream_proxy_works_end_to_end() {
 
     let upstream_tts = OpenAiHttpUpstream::new(
         "tts-proxy".to_string(),
-        format!("http://{addr}"),
+        &format!("http://{addr}"),
         "tts-default".to_string(),
         None,
         24_000,

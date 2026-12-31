@@ -2,9 +2,14 @@ use std::io::Cursor;
 
 use crate::error::{VoxError, VoxResult};
 
-/// Decode WAV (16/24/32-bit int or 32-bit float) into mono f32 samples at 16 kHz.
+/// Decode WAV (16/24/32-bit int or 32-bit float) into mono `f32` samples at 16 kHz.
+///
+/// # Errors
+/// Returns [`VoxError::BadRequest`] if the input is not a valid `RIFF`/`WAVE` stream.
 pub fn decode_audio_to_16k_mono(bytes: &[u8]) -> VoxResult<Vec<f32>> {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    let is_riff = bytes.get(0..4) == Some(b"RIFF");
+    let is_wave = bytes.get(8..12) == Some(b"WAVE");
+    if is_riff && is_wave {
         decode_wav_to_16k_mono(bytes)
     } else {
         Err(VoxError::BadRequest(
@@ -13,40 +18,21 @@ pub fn decode_audio_to_16k_mono(bytes: &[u8]) -> VoxResult<Vec<f32>> {
     }
 }
 
-/// Decode a WAV byte slice into mono 16 kHz f32 samples in `[-1.0, 1.0]`.
+/// Decode a WAV byte slice into mono 16 kHz `f32` samples in `[-1.0, 1.0]`.
+///
+/// # Errors
+/// Returns [`VoxError::BadRequest`] if the WAV header or sample payload is malformed.
 pub fn decode_wav_to_16k_mono(bytes: &[u8]) -> VoxResult<Vec<f32>> {
     let mut reader = hound::WavReader::new(Cursor::new(bytes))
         .map_err(|e| VoxError::BadRequest(format!("invalid WAV header: {e}")))?;
     let spec = reader.spec();
-    let channels = spec.channels as usize;
+    let channels = usize::from(spec.channels);
     if channels == 0 {
         return Err(VoxError::BadRequest("WAV has 0 channels".to_string()));
     }
 
-    let raw_samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| VoxError::BadRequest(format!("WAV float decode error: {e}")))?,
-        hound::SampleFormat::Int => {
-            let max_val = (1_i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
-            reader
-                .samples::<i32>()
-                .map(|r| r.map(|s| (s as f32 / max_val).clamp(-1.0, 1.0)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| VoxError::BadRequest(format!("WAV int decode error: {e}")))?
-        }
-    };
-
-    let mono: Vec<f32> = if channels == 1 {
-        raw_samples
-    } else {
-        raw_samples
-            .chunks_exact(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect()
-    };
-
+    let raw_samples = read_wav_samples(&mut reader, spec)?;
+    let mono = downmix_to_mono(raw_samples, spec.channels);
     if spec.sample_rate == 16_000 {
         Ok(mono)
     } else {
@@ -54,26 +40,71 @@ pub fn decode_wav_to_16k_mono(bytes: &[u8]) -> VoxResult<Vec<f32>> {
     }
 }
 
-/// Convert little-endian signed 16-bit PCM bytes into normalized f32 samples.
-pub fn pcm16le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+fn read_wav_samples(
+    reader: &mut hound::WavReader<Cursor<&[u8]>>,
+    spec: hound::WavSpec,
+) -> VoxResult<Vec<f32>> {
+    match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| VoxError::BadRequest(format!("WAV float decode error: {e}"))),
+        hound::SampleFormat::Int => {
+            let shift = u32::from(spec.bits_per_sample.saturating_sub(1)).min(31);
+            let scale = f64::from(1_u32 << shift);
+            reader
+                .samples::<i32>()
+                .map(|r| r.map(|s| f64_to_f32((f64::from(s) / scale).clamp(-1.0, 1.0))))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| VoxError::BadRequest(format!("WAV int decode error: {e}")))
+        }
+    }
+}
+
+fn downmix_to_mono(samples: Vec<f32>, channels: u16) -> Vec<f32> {
+    if channels <= 1 {
+        return samples;
+    }
+    let ch_usize = usize::from(channels);
+    let ch_f32 = f32::from(channels);
+    samples
+        .chunks_exact(ch_usize)
+        .map(|frame| frame.iter().sum::<f32>() / ch_f32)
         .collect()
 }
 
-/// Convert normalized f32 samples into little-endian signed 16-bit PCM bytes.
+/// Convert little-endian signed 16-bit PCM bytes into normalized `f32` samples.
+///
+/// ```
+/// let pcm = voxd::audio::f32_to_pcm16le_bytes(&[0.0, 0.5, -0.5]);
+/// let samples = voxd::audio::pcm16le_bytes_to_f32(&pcm);
+/// assert_eq!(samples.len(), 3);
+/// assert!((samples[1] - 0.5).abs() < 0.001);
+/// ```
+#[must_use]
+pub fn pcm16le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .filter_map(|b| <[u8; 2]>::try_from(b).ok())
+        .map(|arr| f32::from(i16::from_le_bytes(arr)) / 32_768.0)
+        .collect()
+}
+
+/// Convert normalized `f32` samples into little-endian signed 16-bit PCM bytes.
+#[must_use]
 pub fn f32_to_pcm16le_bytes(samples: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(samples.len() * 2);
     for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        let v = (clamped * 32767.0).round() as i16;
+        let v = sample_f32_to_i16(s);
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
 }
 
-/// Encode normalized mono f32 samples into an in-memory 16-bit PCM WAV file.
+/// Encode normalized mono `f32` samples into an in-memory 16-bit PCM WAV file.
+///
+/// # Errors
+/// Returns [`VoxError::Internal`] if WAV encoding fails.
 pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> VoxResult<Vec<u8>> {
     let spec = hound::WavSpec {
         channels: 1,
@@ -86,9 +117,8 @@ pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> VoxResult<Vec<u8>>
         let mut writer = hound::WavWriter::new(&mut cursor, spec)
             .map_err(|e| VoxError::Internal(format!("wav writer init failed: {e}")))?;
         for &s in samples {
-            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             writer
-                .write_sample(v)
+                .write_sample(sample_f32_to_i16(s))
                 .map_err(|e| VoxError::Internal(format!("wav write error: {e}")))?;
         }
         writer
@@ -99,6 +129,7 @@ pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> VoxResult<Vec<u8>>
 }
 
 /// Fast linear resampler suitable for speech rates (e.g., 24 kHz <-> 16 kHz, 44.1 kHz <-> 16 kHz).
+#[must_use]
 pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     if input.is_empty() || from_rate == 0 || to_rate == 0 {
         return Vec::new();
@@ -106,13 +137,13 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
     if from_rate == to_rate {
         return input.to_vec();
     }
-    let ratio = from_rate as f64 / to_rate as f64;
-    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let ratio = f64::from(from_rate) / f64::from(to_rate);
+    let out_len = f64_to_usize_nonneg((usize_to_f64(input.len()) / ratio).round()).max(1);
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
+        let src_pos = usize_to_f64(i) * ratio;
+        let idx = f64_to_usize_nonneg(src_pos.floor());
+        let frac = f64_to_f32(src_pos - src_pos.floor());
         let a = input.get(idx).copied().unwrap_or(0.0);
         let b = input.get(idx + 1).copied().unwrap_or(a);
         out.push(a + (b - a) * frac);
@@ -121,12 +152,13 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
 }
 
 /// Split long text into natural sentence chunks for low-TTFA streaming TTS.
+#[must_use]
 pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let max_chars = max_chars.max(1);
+    let limit = max_chars.max(1);
     let mut chunks = Vec::new();
     let mut current = String::new();
 
@@ -135,26 +167,10 @@ pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
         if seg.is_empty() {
             continue;
         }
-        if !current.is_empty() && current.chars().count() + seg.chars().count() + 1 > max_chars {
-            chunks.push(std::mem::take(&mut current));
-        }
-        if seg.chars().count() > max_chars {
-            for word in seg.split_whitespace() {
-                if !current.is_empty()
-                    && current.chars().count() + word.chars().count() + 1 > max_chars
-                {
-                    chunks.push(std::mem::take(&mut current));
-                }
-                if !current.is_empty() {
-                    current.push(' ');
-                }
-                current.push_str(word);
-            }
+        if seg.chars().count() > limit {
+            append_oversized_segment(&mut chunks, &mut current, seg, limit);
         } else {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(seg);
+            append_piece(&mut chunks, &mut current, seg, limit);
         }
     }
 
@@ -164,13 +180,63 @@ pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+fn append_oversized_segment(
+    chunks: &mut Vec<String>,
+    current: &mut String,
+    segment: &str,
+    limit: usize,
+) {
+    for word in segment.split_whitespace() {
+        append_piece(chunks, current, word, limit);
+    }
+}
+
+fn append_piece(chunks: &mut Vec<String>, current: &mut String, piece: &str, limit: usize) {
+    let cur_len = current.chars().count();
+    let piece_len = piece.chars().count();
+    if cur_len > 0 && cur_len + piece_len + 1 > limit {
+        chunks.push(std::mem::take(current));
+    }
+    if !current.is_empty() {
+        current.push(' ');
+    }
+    current.push_str(piece);
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn sample_f32_to_i16(sample: f32) -> i16 {
+    // Clamped to [-1.0, 1.0], so scaled value is guaranteed in [-32767.0, 32767.0].
+    (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_f32(v: f64) -> f32 {
+    v as f32
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn usize_to_f64(v: usize) -> f64 {
+    v as f64
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_usize_nonneg(v: f64) -> usize {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else {
+        v as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn roundtrip_wav_and_resample() {
-        let samples: Vec<f32> = (0..2400).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
+        let samples: Vec<f32> = (0..2400_u16)
+            .map(|i| (f32::from(i) * 0.05).sin() * 0.5)
+            .collect();
         let wav = encode_wav_pcm16(&samples, 24_000).unwrap();
         let decoded = decode_audio_to_16k_mono(&wav).unwrap();
         assert_eq!(decoded.len(), 1600);

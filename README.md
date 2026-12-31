@@ -24,9 +24,24 @@ Low-latency, model-swappable Rust speech server exposing the **OpenAI Audio REST
 ## Quick Start
 
 ```bash
-cargo test
+./scripts/install-tools.sh   # provisions pinned repo-local tools in .tools/bin
+./scripts/check              # fmt, strict clippy, tests, doctests, complexity, structural checks
 cargo run -- --config config.example.toml
 ```
+
+## Quality Gates & Analysis Limits
+
+`./scripts/check` is the single local and CI entry point:
+
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --locked --all-targets -- -D warnings` (default + `pedantic` + explicit restriction lints; `unsafe_code = "forbid"`)
+3. `cargo test --locked --all-targets` and `cargo test --locked --doc`
+4. `scripts/check-complexity.py src` (`rust-code-analysis-cli` @ `50f61cd7`: own cyclomatic ≤ 10 and cognitive ≤ 10 per function/closure, failing on tree-sitter parse errors or incomplete reports)
+5. `deslop-please --lang rust` (`0.3.0`: `module-cycle`, `tangle`, `field-leak`, `shallow-module`)
+
+**Known static-analysis blind spots:**
+- `rust-code-analysis-cli` parses raw Rust syntax via `tree-sitter-rust` without macro expansion (`macro_rules!` / proc-macros) and without evaluating `#[cfg(...)]` predicates; complex control flow hidden inside declarative macros is not expanded, and `#[cfg]`-gated branches are parsed syntactically regardless of active target features.
+- `deslop-please` checks one Rust target/feature configuration at a time (default host features); `#[cfg(not(unix))]` paths on Unix hosts are not analyzed unless checked with `--target`.
 
 ## License
 

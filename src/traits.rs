@@ -46,10 +46,16 @@ pub enum SttStreamEvent {
 
 /// Stateful per-connection streaming STT session.
 pub trait SttStream: Send {
-    /// Push 16 kHz mono f32 samples in `[-1.0, 1.0]`.
+    /// Push 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying streaming recognizer fails.
     fn push(&mut self, samples_16k: &[f32]) -> VoxResult<Vec<SttStreamEvent>>;
 
     /// Flush any pending partial words at end-of-turn or disconnect.
+    ///
+    /// # Errors
+    /// Returns an error if final decoding fails.
     fn finish(&mut self) -> VoxResult<Vec<SttStreamEvent>>;
 }
 
@@ -60,7 +66,10 @@ pub trait SttEngine: Send + Sync {
 
     fn supported_languages(&self) -> Vec<String>;
 
-    /// Transcribe a complete 16 kHz mono f32 audio buffer.
+    /// Transcribe a complete 16 kHz mono `f32` audio buffer.
+    ///
+    /// # Errors
+    /// Returns an error if the language is unsupported or transcription fails.
     async fn transcribe(
         &self,
         samples_16k: Vec<f32>,
@@ -68,6 +77,9 @@ pub trait SttEngine: Send + Sync {
     ) -> VoxResult<TranscriptionResult>;
 
     /// Create a live streaming STT session if supported by this engine.
+    ///
+    /// # Errors
+    /// Returns an error if the streaming session cannot be initialized.
     fn create_stream(&self, _opts: &TranscribeOptions) -> VoxResult<Option<Box<dyn SttStream>>> {
         Ok(None)
     }
@@ -93,7 +105,7 @@ impl Default for SynthesizeRequest {
     }
 }
 
-/// A chunk of synthesized mono PCM audio (f32 in `[-1.0, 1.0]`).
+/// A chunk of synthesized mono PCM audio (`f32` in `[-1.0, 1.0]`).
 #[derive(Debug, Clone)]
 pub struct AudioChunk {
     pub samples: Vec<f32>,
@@ -112,24 +124,24 @@ pub trait TtsEngine: Send + Sync {
     fn voices(&self) -> Vec<String>;
 
     /// Stream synthesized audio chunks (typically sentence-by-sentence for low TTFA).
+    ///
+    /// # Errors
+    /// Returns an error if synthesis cannot be started (e.g., unknown voice or backend fault).
     async fn synthesize_stream(&self, req: SynthesizeRequest) -> VoxResult<AudioChunkStream>;
-}
-
-/// Turn-detection decision returned by `TurnDetector`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TurnAssessment {
-    /// Instantaneous speech probability from VAD in `[0.0, 1.0]`.
-    pub speech_prob: f32,
-    /// Optional semantic end-of-turn probability in `[0.0, 1.0]` when evaluated at a pause.
-    pub eot_prob: Option<f32>,
 }
 
 /// Per-connection stateful VAD + semantic turn detector.
 pub trait TurnDetectorSession: Send {
-    /// Feed 16 kHz mono f32 audio (typically 32 ms / 512 samples) and get speech probability.
+    /// Feed 16 kHz mono `f32` audio (typically 32 ms / 512 samples) and get speech probability.
+    ///
+    /// # Errors
+    /// Returns an error if VAD inference fails.
     fn process_vad(&mut self, samples_16k: &[f32]) -> VoxResult<f32>;
 
-    /// Evaluate semantic end-of-turn probability over recent utterance audio (16 kHz mono f32).
+    /// Evaluate semantic end-of-turn probability over recent utterance audio (16 kHz mono `f32`).
+    ///
+    /// # Errors
+    /// Returns an error if semantic EOT inference fails.
     fn evaluate_eot(&mut self, utterance_16k: &[f32]) -> VoxResult<Option<f32>>;
 
     /// Reset internal VAD/turn state after turn commit or clear.
@@ -138,5 +150,9 @@ pub trait TurnDetectorSession: Send {
 
 /// Factory for per-connection turn detector sessions.
 pub trait TurnDetector: Send + Sync {
+    /// Create a fresh turn-detection session for one connection.
+    ///
+    /// # Errors
+    /// Returns an error if session state cannot be initialized.
     fn create_session(&self) -> VoxResult<Box<dyn TurnDetectorSession>>;
 }
