@@ -1,29 +1,33 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ndarray::{Array, Array3};
+use num_traits::ToPrimitive;
 use ort::session::Session;
 use ort::tensor::PrimitiveTensorElementType;
 use ort::value::{DynValue, OwnedTensorArrayData, Tensor};
 use rand_distr::{Distribution, Normal};
 use serde::Deserialize;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::Mutex;
 use tracing::info;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::audio::split_text_chunks;
+use crate::audio::{split_text_chunks, usize_to_f32};
 use crate::config::ThreadingConfig;
-use crate::engines::{build_ort_session, dim_to_usize};
+use crate::engines::{
+    MAX_CHUNK_SAMPLES, build_ort_session, check_mono_output, dim_to_usize, load_json, load_voices,
+    normalize_language, resolve_voice, stream_synthesis,
+};
 use crate::error::{VoxError, VoxResult};
 use crate::traits::{AudioChunk, AudioChunkStream, SynthesizeRequest, TtsEngine};
 
-const AVAILABLE_LANGS: &[&str] = &[
+// Supertonic 3 model card: "na" is not one of the 31 advertised languages.
+const AVAILABLE_LANGS: [&str; 31] = [
     "en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu",
-    "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi", "na",
+    "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,7 +57,7 @@ struct VoiceStyleFile {
 #[derive(Debug, Deserialize)]
 struct StyleTensorJson {
     data: Vec<Vec<Vec<f32>>>,
-    dims: Vec<usize>,
+    dims: [usize; 3],
 }
 
 #[derive(Clone)]
@@ -81,11 +85,9 @@ pub struct SupertonicOnnxEngine {
     sessions: Arc<Mutex<SupertonicSessions>>,
 }
 
-struct ChunkSynthParams<'a> {
-    cfg: &'a SupertonicConfig,
-    indexer: &'a [i64],
-    style: &'a VoiceStyle,
-    lang: &'a str,
+struct ChunkSynthParams {
+    cfg: SupertonicConfig,
+    style: VoiceStyle,
     total_steps: usize,
     speed: f32,
 }
@@ -106,8 +108,12 @@ impl SupertonicOnnxEngine {
     ) -> Result<Self> {
         let cfg: SupertonicConfig = load_json(&onnx_dir.join("tts.json"))?;
         let indexer: Vec<i64> = load_json(&onnx_dir.join("unicode_indexer.json"))?;
+        cfg.validate()?;
+        ensure!(!indexer.is_empty(), "empty Supertonic Unicode indexer");
+        supertonic_language(&default_language)?;
+        let voices = load_voices(voices_dir, "json", load_voice_style)?;
+        resolve_voice(&voices, None, &default_voice)?;
         let sessions = load_sessions(onnx_dir, threading)?;
-        let voices = load_voice_styles(voices_dir)?;
 
         info!(
             alias = %alias,
@@ -128,25 +134,12 @@ impl SupertonicOnnxEngine {
         })
     }
 
-    fn resolve_voice(&self, requested: Option<&str>) -> VoxResult<VoiceStyle> {
-        let name = requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.default_voice);
-        self.voices
-            .get(name)
-            .or_else(|| self.voices.get(&self.default_voice))
-            .or_else(|| self.voices.values().next())
-            .cloned()
-            .ok_or_else(|| VoxError::NotFound(format!("Supertonic voice '{name}' not found")))
-    }
-
     fn synthesize_chunk_sync(
         sessions: &mut SupertonicSessions,
-        params: &ChunkSynthParams<'_>,
-        text: &str,
+        params: &ChunkSynthParams,
+        text_ids: Vec<i64>,
     ) -> VoxResult<Vec<f32>> {
-        let (text_ids_val, text_mask_val) = encode_text_ids(text, params.lang, params.indexer)?;
+        let (text_ids_val, text_mask_val) = text_inputs(text_ids)?;
         let duration_sec = predict_duration(
             &mut sessions.dp,
             &text_ids_val,
@@ -161,10 +154,10 @@ impl SupertonicOnnxEngine {
             &style_ttl_val,
             &text_mask_val,
         )?;
-        let wav_len = duration_to_samples(duration_sec, params.cfg.ae.sample_rate);
+        let wav_len = duration_to_samples(duration_sec, params.cfg.ae.sample_rate)?;
         let denoised = denoise_latent(
             &mut sessions.vector_est,
-            params.cfg,
+            &params.cfg,
             wav_len,
             &text_emb_val,
             &style_ttl_val,
@@ -175,10 +168,37 @@ impl SupertonicOnnxEngine {
     }
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed reading {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))
+impl SupertonicConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            crate::audio::SPEECH_SAMPLE_RATES.contains(&self.ae.sample_rate),
+            "invalid Supertonic sample rate"
+        );
+        ensure!(
+            (1..=65_536).contains(&self.ae.base_chunk_size),
+            "invalid Supertonic base chunk size"
+        );
+        ensure!(
+            (1..=64).contains(&self.ttl.chunk_compress_factor),
+            "invalid Supertonic compression factor"
+        );
+        ensure!(
+            (1..=4096).contains(&self.ttl.latent_dim),
+            "invalid Supertonic latent dimension"
+        );
+        Ok(())
+    }
+}
+
+fn supertonic_language(language: &str) -> VoxResult<&'static str> {
+    let tag = normalize_language(language)?;
+    let base = tag.split_once('-').map_or(tag.as_str(), |(base, _)| base);
+    AVAILABLE_LANGS
+        .into_iter()
+        .find(|code| *code == base)
+        .ok_or_else(|| {
+            VoxError::BadRequest(format!("unsupported Supertonic language '{language}'"))
+        })
 }
 
 fn load_sessions(onnx_dir: &Path, threading: &ThreadingConfig) -> Result<SupertonicSessions> {
@@ -190,47 +210,34 @@ fn load_sessions(onnx_dir: &Path, threading: &ThreadingConfig) -> Result<Superto
     })
 }
 
-fn load_voice_styles(voices_dir: &Path) -> Result<BTreeMap<String, VoiceStyle>> {
-    let mut voices = BTreeMap::new();
-    for entry in std::fs::read_dir(voices_dir)
-        .with_context(|| format!("failed reading voices dir {}", voices_dir.display()))?
-    {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let parsed: VoiceStyleFile = load_json(&path)?;
-        voices.insert(
-            stem.to_string(),
-            VoiceStyle {
-                ttl: tensor_from_json(&parsed.style_ttl)?,
-                dp: tensor_from_json(&parsed.style_dp)?,
-            },
-        );
-    }
-    if voices.is_empty() {
-        bail!(
-            "no Supertonic voice style JSON files found in {}",
-            voices_dir.display()
-        );
-    }
-    Ok(voices)
+fn load_voice_style(path: &Path) -> Result<VoiceStyle> {
+    let parsed: VoiceStyleFile = load_json(path)?;
+    Ok(VoiceStyle {
+        ttl: tensor_from_json(parsed.style_ttl, [1, 50, 256])?,
+        dp: tensor_from_json(parsed.style_dp, [1, 8, 16])?,
+    })
 }
 
-fn encode_text_ids(
-    text: &str,
-    lang: &str,
-    indexer: &[i64],
-) -> VoxResult<(ort::value::DynValue, ort::value::DynValue)> {
-    let processed = preprocess_text(text, lang);
-    let len = processed.chars().count().max(1);
-    let mut text_ids = vec![0_i64; len];
-    for (slot, ch) in text_ids.iter_mut().zip(processed.chars()) {
-        *slot = indexer.get(ch as usize).copied().unwrap_or(-1);
-    }
+fn encode_text_ids(text: &str, lang: &str, indexer: &[i64]) -> VoxResult<Vec<i64>> {
+    preprocess_text(text, lang)
+        .chars()
+        .map(|ch| {
+            indexer
+                .get(ch as usize)
+                .copied()
+                .filter(|id| *id >= 0)
+                .ok_or_else(|| {
+                    VoxError::BadRequest(format!(
+                        "unsupported Supertonic character U+{:04X}",
+                        u32::from(ch)
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn text_inputs(text_ids: Vec<i64>) -> VoxResult<(DynValue, DynValue)> {
+    let len = text_ids.len();
     let ids_arr = Array::from_shape_vec((1, len), text_ids)
         .map_err(|e| VoxError::Internal(format!("text_ids shape: {e}")))?;
     let mask_arr = Array3::<f32>::ones((1, 1, len));
@@ -261,7 +268,15 @@ fn predict_duration(
     let (_, dur_slice) = dur_tensor
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("supertonic dp extract: {e}")))?;
-    Ok((dur_slice.first().copied().unwrap_or(1.0) / speed.max(0.25)).max(0.05))
+    let [duration] = dur_slice else {
+        return Err(VoxError::Internal(
+            "expected one Supertonic duration".into(),
+        ));
+    };
+    if !duration.is_finite() || *duration <= 0.0 {
+        return Err(VoxError::Internal("invalid Supertonic duration".into()));
+    }
+    Ok((duration / speed.max(0.25)).max(0.05))
 }
 
 fn encode_text_embeddings(
@@ -296,10 +311,15 @@ fn denoise_latent(
     text_mask_val: &ort::value::DynValue,
     total_steps: usize,
 ) -> VoxResult<Array3<f32>> {
-    let chunk_size = (cfg.ae.base_chunk_size * cfg.ttl.chunk_compress_factor).max(1);
-    let latent_len = wav_len.div_ceil(chunk_size).max(1);
+    let chunk_size = cfg.ae.base_chunk_size * cfg.ttl.chunk_compress_factor;
+    let latent_len = wav_len.div_ceil(chunk_size);
     let latent_dim = cfg.ttl.latent_dim * cfg.ttl.chunk_compress_factor;
 
+    if latent_dim.saturating_mul(latent_len) > 8 * 1024 * 1024 {
+        return Err(VoxError::Internal(
+            "oversized Supertonic latent tensor".into(),
+        ));
+    }
     let mut rng = rand::rng();
     let normal = Normal::new(0.0_f32, 1.0_f32)
         .map_err(|e| VoxError::Internal(format!("normal dist: {e}")))?;
@@ -335,6 +355,7 @@ fn run_denoise_step(
     step: usize,
     ctx: &DenoiseContext<'_>,
 ) -> VoxResult<Array3<f32>> {
+    let expected_shape = xt.dim();
     let xt_val = to_ort_value(xt, "noisy_latent")?;
     let cur_step_val = to_ort_value(Array::from_elem(1, usize_to_f32(step)), "current_step")?;
     let est_out = vector_est
@@ -354,7 +375,11 @@ fn run_denoise_step(
     let (shape, data) = den_tensor
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("supertonic denoised extract: {e}")))?;
-    extract_array3(shape, data, "denoised_latent")
+    let denoised = extract_array3(shape, data, "denoised_latent")?;
+    if denoised.dim() != expected_shape {
+        return Err(VoxError::Internal("Supertonic latent shape changed".into()));
+    }
+    Ok(denoised)
 }
 
 fn run_vocoder(vocoder: &mut Session, xt: Array3<f32>, wav_len: usize) -> VoxResult<Vec<f32>> {
@@ -365,24 +390,23 @@ fn run_vocoder(vocoder: &mut Session, xt: Array3<f32>, wav_len: usize) -> VoxRes
     let wav_tensor = voc_out
         .get("wav_tts")
         .ok_or_else(|| VoxError::Internal("supertonic vocoder missing 'wav_tts' output".into()))?;
-    let (_, wav_slice) = wav_tensor
+    let (shape, wav_slice) = wav_tensor
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("supertonic wav extract: {e}")))?;
-    let actual_len = wav_len.min(wav_slice.len());
-    Ok(wav_slice.get(..actual_len).unwrap_or_default().to_vec())
+    check_mono_output(shape, wav_slice)?;
+    Ok(wav_slice.iter().take(wav_len).copied().collect())
 }
 
 fn extract_array3(shape: &[i64], data: &[f32], label: &str) -> VoxResult<Array3<f32>> {
-    let (Some(&d0), Some(&d1), Some(&d2)) = (shape.first(), shape.get(1), shape.get(2)) else {
+    let &[1, d1, d2] = shape else {
         return Err(VoxError::Internal(format!(
             "expected 3D {label} tensor, got shape {shape:?}"
         )));
     };
-    let dims = (
-        dim_to_usize(d0, label)?,
-        dim_to_usize(d1, label)?,
-        dim_to_usize(d2, label)?,
-    );
+    if data.is_empty() {
+        return Err(VoxError::Internal(format!("empty {label} tensor")));
+    }
+    let dims = (1, dim_to_usize(d1, label)?, dim_to_usize(d2, label)?);
     Array3::from_shape_vec(dims, data.to_vec())
         .map_err(|e| VoxError::Internal(format!("{label} shape: {e}")))
 }
@@ -412,67 +436,47 @@ impl TtsEngine for SupertonicOnnxEngine {
     }
 
     async fn synthesize_stream(&self, req: SynthesizeRequest) -> VoxResult<AudioChunkStream> {
-        let style = self.resolve_voice(req.voice.as_deref())?;
-        let lang = req
-            .language
-            .as_deref()
-            .map(str::trim)
-            .filter(|l| AVAILABLE_LANGS.contains(l))
-            .unwrap_or(&self.default_language)
-            .to_string();
-        let chunks = split_text_chunks(&req.text, 260);
-        let cfg = self.cfg.clone();
-        let indexer = self.indexer.clone();
-        let sessions = self.sessions.clone();
-        let total_steps = self.total_steps;
-        let speed = req.speed;
-
-        let (tx, rx) = mpsc::channel::<VoxResult<AudioChunk>>(4);
-        tokio::task::spawn_blocking(move || {
-            let Ok(mut guard) = sessions.lock() else {
-                drop(tx.blocking_send(Err(VoxError::Internal(
-                    "supertonic session mutex poisoned".into(),
-                ))));
-                return;
-            };
-            let params = ChunkSynthParams {
-                cfg: &cfg,
-                indexer: &indexer,
-                style: &style,
-                lang: &lang,
-                total_steps,
-                speed,
-            };
-            for chunk_text in chunks {
-                let res =
-                    Self::synthesize_chunk_sync(&mut guard, &params, &chunk_text).map(|samples| {
-                        AudioChunk {
-                            samples,
-                            sample_rate: cfg.ae.sample_rate,
-                        }
-                    });
-                if tx.blocking_send(res).is_err() {
-                    break;
-                }
-            }
-        });
-
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        let (_, style) = resolve_voice(&self.voices, req.voice.as_deref(), &self.default_voice)?;
+        let lang = supertonic_language(req.language.as_deref().unwrap_or(&self.default_language))?;
+        let chunks = split_text_chunks(&req.text, 260)
+            .into_iter()
+            .map(|text| encode_text_ids(&text, lang, &self.indexer))
+            .collect::<VoxResult<Vec<_>>>()?;
+        let params = ChunkSynthParams {
+            cfg: self.cfg.clone(),
+            style: style.clone(),
+            total_steps: self.total_steps,
+            speed: req.speed,
+        };
+        Ok(stream_synthesis(
+            Arc::clone(&self.sessions),
+            chunks,
+            move |sessions, ids| {
+                Ok(AudioChunk {
+                    samples: Self::synthesize_chunk_sync(sessions, &params, ids)?,
+                    sample_rate: params.cfg.ae.sample_rate,
+                })
+            },
+        ))
     }
 }
 
-fn tensor_from_json(t: &StyleTensorJson) -> Result<Array3<f32>> {
-    let [d0, d1, d2] = t.dims.as_slice() else {
-        bail!("expected 3D Supertonic style tensor, got {:?}", t.dims);
-    };
-    let mut flat = Vec::with_capacity(d0 * d1 * d2);
-    for a in &t.data {
-        for b in a {
-            flat.extend_from_slice(b);
+fn tensor_from_json(t: StyleTensorJson, expected: [usize; 3]) -> Result<Array3<f32>> {
+    let [batch, rows, cols] = expected;
+    ensure!(
+        t.dims == expected && t.data.len() == batch,
+        "expected Supertonic style dimensions {expected:?}, got {:?}",
+        t.dims
+    );
+    let mut flat = Vec::new();
+    for matrix in t.data {
+        ensure!(matrix.len() == rows, "incorrect Supertonic style row count");
+        for row in matrix {
+            ensure!(row.len() == cols, "incorrect Supertonic style column count");
+            flat.extend(row);
         }
     }
-    Array3::from_shape_vec((*d0, *d1, *d2), flat)
-        .context("failed reshaping Supertonic style tensor")
+    Array3::from_shape_vec(expected, flat).context("failed reshaping Supertonic style tensor")
 }
 
 fn preprocess_text(text: &str, lang: &str) -> String {
@@ -496,17 +500,55 @@ fn preprocess_text(text: &str, lang: &str) -> String {
     format!("<{lang}>{trimmed}</{lang}>")
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn usize_to_f32(v: usize) -> f32 {
-    v as f32
+fn duration_to_samples(duration_sec: f32, sample_rate: u32) -> VoxResult<usize> {
+    let samples = (f64::from(duration_sec) * f64::from(sample_rate)).ceil();
+    samples
+        .to_usize()
+        .filter(|n| (1..=MAX_CHUNK_SAMPLES).contains(n))
+        .ok_or_else(|| VoxError::Internal("invalid Supertonic sample count".into()))
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn duration_to_samples(duration_sec: f32, sample_rate: u32) -> usize {
-    let samples = (f64::from(duration_sec) * f64::from(sample_rate)).ceil();
-    if !samples.is_finite() || samples <= 0.0 {
-        0
-    } else {
-        samples as usize
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_variants_resolve_only_to_published_codes() -> Result<()> {
+        assert_eq!(supertonic_language(" SV_se ")?, "sv");
+        assert_eq!(supertonic_language("pt-BR")?, "pt");
+        for invalid in ["na", "zz", "en-", ""] {
+            assert!(supertonic_language(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_codepoints_never_become_negative_tensor_ids() {
+        let mut indexer = [1; 128];
+        assert!(encode_text_ids("hi", "en", &indexer).is_ok());
+        assert!(encode_text_ids("hi🙂", "en", &indexer).is_err());
+        indexer.fill(-1);
+        assert!(encode_text_ids("hi", "en", &indexer).is_err());
+    }
+
+    #[test]
+    fn reject_ragged_or_overflowing_style_shapes() {
+        for dims in [[1, 2, 2], [usize::MAX; 3]] {
+            let style = StyleTensorJson {
+                dims,
+                data: vec![vec![vec![0.0], vec![0.0; 3]]],
+            };
+            assert!(tensor_from_json(style, [1, 2, 2]).is_err());
+        }
+        assert!(extract_array3(&[1, 1, 1, 1], &[0.0], "latent").is_err());
+    }
+
+    #[test]
+    fn duration_rejects_nonfinite_and_oversized_sample_counts() -> Result<()> {
+        assert_eq!(duration_to_samples(0.5, 44_100)?, 22_050);
+        for seconds in [f32::NAN, f32::INFINITY, -1.0, f32::MAX] {
+            assert!(duration_to_samples(seconds, 44_100).is_err());
+        }
+        Ok(())
     }
 }

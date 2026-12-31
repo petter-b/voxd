@@ -1,5 +1,8 @@
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::client::IntoClientRequest};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -118,7 +121,16 @@ impl TtsEngine for MockTts {
         vec!["af_heart".to_string(), "F1".to_string()]
     }
 
-    async fn synthesize_stream(&self, _req: SynthesizeRequest) -> VoxResult<AudioChunkStream> {
+    async fn synthesize_stream(&self, req: SynthesizeRequest) -> VoxResult<AudioChunkStream> {
+        if req.text == "hold open" {
+            let first = AudioChunk {
+                samples: vec![0.1; 240],
+                sample_rate: self.sample_rate,
+            };
+            return Ok(Box::pin(
+                futures_util::stream::iter([Ok(first)]).chain(futures_util::stream::pending()),
+            ));
+        }
         let sr = self.sample_rate;
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
@@ -196,7 +208,7 @@ fn test_state() -> AppState {
 }
 
 #[tokio::test]
-async fn health_auth_and_models_contract() {
+async fn health_auth_and_models_contract() -> Result<()> {
     let app = build_router(
         test_state(),
         AuthConfig::with_bearer_token("test-secret"),
@@ -206,24 +218,24 @@ async fn health_auth_and_models_contract() {
     // Unauthenticated healthz & readyz succeed
     let resp = app
         .clone()
-        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        .oneshot(Request::get("/healthz").body(Body::empty())?)
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
 
     let resp = app
         .clone()
-        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        .oneshot(Request::get("/readyz").body(Body::empty())?)
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
 
+    check_models_auth(app).await
+}
+async fn check_models_auth(app: axum::Router) -> Result<()> {
     // /v1/models rejects missing token
     let resp = app
         .clone()
-        .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        .oneshot(Request::get("/v1/models").body(Body::empty())?)
+        .await?;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // /v1/models succeeds with valid token
@@ -231,27 +243,27 @@ async fn health_auth_and_models_contract() {
         .oneshot(
             Request::get("/v1/models")
                 .header("authorization", "Bearer test-secret")
-                .body(Body::empty())
-                .unwrap(),
+                .body(Body::empty())?,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let ids: Vec<&str> = json["data"]
-        .as_array()
-        .unwrap()
+    let body = resp.into_body().collect().await?.to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let ids: Vec<&str> = json
+        .get("data")
+        .and_then(Value::as_array)
+        .context("model data")?
         .iter()
-        .map(|m| m["id"].as_str().unwrap())
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
         .collect();
     assert!(ids.contains(&"stt-default"));
     assert!(ids.contains(&"tts-default"));
     assert!(ids.contains(&"tts-sv"));
+    Ok(())
 }
 
 #[tokio::test]
-async fn rest_transcriptions_and_streaming_speech() {
+async fn rest_streaming_speech() -> Result<()> {
     let app = build_router(test_state(), AuthConfig::default(), 10 * 1024 * 1024);
 
     // 1. Streaming PCM TTS
@@ -267,15 +279,19 @@ async fn rest_transcriptions_and_streaming_speech() {
         .oneshot(
             Request::post("/v1/audio/speech")
                 .header("content-type", "application/json")
-                .body(Body::from(speech_req.to_string()))
-                .unwrap(),
+                .body(Body::from(speech_req.to_string()))?,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()["content-type"], "audio/pcm");
-    assert_eq!(resp.headers()["x-audio-sample-rate"], "24000");
-    let pcm_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        resp.headers().get("content-type").context("content type")?,
+        "audio/pcm"
+    );
+    assert_eq!(
+        resp.headers().get("x-audio-sample-rate").context("rate")?,
+        "24000"
+    );
+    let pcm_bytes = resp.into_body().collect().await?.to_bytes();
     // 2 chunks * 480 samples * 2 bytes
     assert_eq!(pcm_bytes.len(), 960 * 2);
 
@@ -283,6 +299,7 @@ async fn rest_transcriptions_and_streaming_speech() {
     let wav_req = serde_json::json!({
         "model": "tts-sv",
         "input": "Hej!",
+        "voice": "F1",
         "response_format": "wav"
     });
     let resp = app
@@ -290,18 +307,27 @@ async fn rest_transcriptions_and_streaming_speech() {
         .oneshot(
             Request::post("/v1/audio/speech")
                 .header("content-type", "application/json")
-                .body(Body::from(wav_req.to_string()))
-                .unwrap(),
+                .body(Body::from(wav_req.to_string()))?,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    let wav_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&wav_bytes[0..4], b"RIFF");
-    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    let wav_bytes = resp.into_body().collect().await?.to_bytes();
+    assert_eq!(wav_bytes.get(0..4).context("RIFF")?, b"RIFF");
+    assert_eq!(wav_bytes.get(8..12).context("WAVE")?, b"WAVE");
 
-    // 3. Multipart STT transcription
-    let sample_wav = encode_wav_pcm16(&vec![0.1; 1600], 16_000).unwrap();
+    assert_eq!(
+        hound::WavReader::new(std::io::Cursor::new(wav_bytes))?
+            .spec()
+            .sample_rate,
+        44100
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn multipart_transcription() -> Result<()> {
+    let app = build_router(test_state(), AuthConfig::default(), 10 * 1024 * 1024);
+    let sample_wav = encode_wav_pcm16(&vec![0.1; 1600], 16_000)?;
     let boundary = "voxd-test-boundary";
     let mut multipart_body = Vec::new();
     multipart_body.extend_from_slice(
@@ -328,34 +354,21 @@ async fn rest_transcriptions_and_streaming_speech() {
                     "content-type",
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .body(Body::from(multipart_body))
-                .unwrap(),
+                .body(Body::from(multipart_body))?,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["text"], "hej världen");
+    let body = resp.into_body().collect().await?.to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(field(&json, "/text"), "hej världen");
+    Ok(())
 }
 
 #[tokio::test]
-async fn realtime_ws_vad_eot_and_tts_stream() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = build_router(test_state(), AuthConfig::default(), 10 * 1024 * 1024);
+async fn realtime_ws_vad_eot_and_tts_stream() -> Result<()> {
+    let (addr, server_task) = start_server(AuthConfig::disabled()).await?;
 
-    let server_task = tokio::spawn(async move {
-        drop(axum::serve(listener, app).await);
-    });
-
-    let url = format!("ws://{addr}/v1/realtime");
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-
-    // 1. Expect session.created
-    let first = ws.next().await.unwrap().unwrap();
-    let created: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-    assert_eq!(created["type"], "session.created");
+    let mut ws = open_session(addr).await?;
 
     // 2. Push loud speech chunk (triggers speech_started + delta) then silence (triggers speech_stopped + completed)
     let loud_pcm = f32_to_pcm16le_bytes(&vec![0.5; 2400]);
@@ -367,8 +380,7 @@ async fn realtime_ws_vad_eot_and_tts_stream() {
         .to_string()
         .into(),
     ))
-    .await
-    .unwrap();
+    .await?;
 
     let quiet_pcm = f32_to_pcm16le_bytes(&vec![0.0; 4800]);
     ws.send(WsMsg::Text(
@@ -379,32 +391,28 @@ async fn realtime_ws_vad_eot_and_tts_stream() {
         .to_string()
         .into(),
     ))
-    .await
-    .unwrap();
+    .await?;
 
-    let mut saw_started = false;
-    let mut saw_stopped = false;
-    let mut saw_completed = false;
-    for _ in 0..6 {
-        let msg = ws.next().await.unwrap().unwrap();
-        let ev: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-        match ev["type"].as_str().unwrap() {
-            "input_audio_buffer.speech_started" => saw_started = true,
-            "input_audio_buffer.speech_stopped" => {
-                saw_stopped = true;
-                assert!(ev["eot_probability"].as_f64().unwrap() > 0.9);
-            }
-            "conversation.item.input_audio_transcription.completed" => {
-                assert_eq!(ev["transcript"], "hej världen");
-                saw_completed = true;
-                break;
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_started && saw_stopped && saw_completed);
+    expect_event(&mut ws, "input_audio_buffer.speech_started").await?;
+    let stopped = expect_event(&mut ws, "input_audio_buffer.speech_stopped").await?;
+    assert!(
+        stopped
+            .get("eot_probability")
+            .and_then(Value::as_f64)
+            .is_some_and(|p| p > 0.9)
+    );
+    let completed = expect_event(
+        &mut ws,
+        "conversation.item.input_audio_transcription.completed",
+    )
+    .await?;
+    assert_eq!(field(&completed, "/transcript"), "hej världen");
 
-    // 3. Request streaming TTS over WS
+    check_tts_stream(&mut ws).await?;
+    server_task.abort();
+    Ok(())
+}
+async fn check_tts_stream(ws: &mut Socket) -> Result<()> {
     ws.send(WsMsg::Text(
         serde_json::json!({
             "type": "response.create",
@@ -413,18 +421,16 @@ async fn realtime_ws_vad_eot_and_tts_stream() {
         .to_string()
         .into(),
     ))
-    .await
-    .unwrap();
+    .await?;
 
     let mut audio_deltas = 0;
     let mut saw_done = false;
-    for _ in 0..8 {
-        let msg = ws.next().await.unwrap().unwrap();
-        let ev: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-        match ev["type"].as_str().unwrap() {
+    for _ in 0..32 {
+        let ev = next_event(ws).await?;
+        match field(&ev, "/type") {
             "response.audio.delta" => audio_deltas += 1,
             "response.done" => {
-                assert_eq!(ev["status"], "completed");
+                assert_eq!(field(&ev, "/status"), "completed");
                 saw_done = true;
                 break;
             }
@@ -433,19 +439,12 @@ async fn realtime_ws_vad_eot_and_tts_stream() {
     }
     assert_eq!(audio_deltas, 2);
     assert!(saw_done);
-
-    server_task.abort();
+    Ok(())
 }
 
 #[tokio::test]
-async fn openai_http_upstream_proxy_works_end_to_end() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = build_router(test_state(), AuthConfig::default(), 10 * 1024 * 1024);
-
-    let server_task = tokio::spawn(async move {
-        drop(axum::serve(listener, app).await);
-    });
+async fn openai_http_upstream_proxy_works_end_to_end() -> Result<()> {
+    let (addr, server_task) = start_server(AuthConfig::disabled()).await?;
 
     let upstream = OpenAiHttpUpstream::new(
         "stt-accurate".to_string(),
@@ -456,8 +455,7 @@ async fn openai_http_upstream_proxy_works_end_to_end() {
     );
     let stt_res = upstream
         .transcribe(vec![0.1; 1600], TranscribeOptions::default())
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(stt_res.text, "hello world");
 
     let upstream_tts = OpenAiHttpUpstream::new(
@@ -470,15 +468,180 @@ async fn openai_http_upstream_proxy_works_end_to_end() {
     let mut stream = upstream_tts
         .synthesize_stream(SynthesizeRequest {
             text: "Hello proxy".to_string(),
+            voice: Some("af_heart".into()),
             ..SynthesizeRequest::default()
         })
-        .await
-        .unwrap();
+        .await?;
     let mut total_samples = 0;
     while let Some(chunk) = stream.next().await {
-        total_samples += chunk.unwrap().samples.len();
+        total_samples += chunk?.samples.len();
     }
     assert_eq!(total_samples, 960);
 
     server_task.abort();
+    Ok(())
+}
+
+fn field<'a>(event: &'a Value, path: &str) -> &'a str {
+    event
+        .pointer(path)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_event(ws: &mut Socket) -> Result<Value> {
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await?
+        .context("session ended")??;
+    Ok(serde_json::from_str(msg.to_text()?)?)
+}
+
+async fn send_event(ws: &mut Socket, event: Value) -> Result<()> {
+    ws.send(WsMsg::Text(event.to_string().into())).await?;
+    Ok(())
+}
+
+async fn expect_event(ws: &mut Socket, expected: &str) -> Result<Value> {
+    for _ in 0..32 {
+        let event = next_event(ws).await?;
+        if field(&event, "/type") == expected {
+            return Ok(event);
+        }
+        anyhow::ensure!(
+            field(&event, "/type") != "error" && field(&event, "/type") != "response.done",
+            "unexpected terminal event: {event}"
+        );
+    }
+    anyhow::bail!("missing event: {expected}")
+}
+
+async fn start_server(
+    auth: AuthConfig,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = build_router(test_state(), auth, 10 * 1024 * 1024);
+    let task = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    Ok((addr, task))
+}
+
+#[tokio::test]
+async fn protected_audio_routes_and_ws_upgrade_require_bearer() -> Result<()> {
+    let (addr, task) = start_server(AuthConfig::with_bearer_token("secret")).await?;
+    for route in ["speech", "transcriptions"] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/audio/{route}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let url = format!("ws://{addr}/v1/realtime");
+    let result = tokio_tungstenite::connect_async(&url).await;
+    assert!(
+        matches!(result,Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==StatusCode::UNAUTHORIZED)
+    );
+    let mut request = url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer secret".parse()?);
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+    assert_eq!(
+        field(&next_event(&mut ws).await?, "/type"),
+        "session.created"
+    );
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_rejects_bad_updates_and_synthesizes_conversation_item() -> Result<()> {
+    let (addr, task) = start_server(AuthConfig::disabled()).await?;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/realtime")).await?;
+    reject_bad_updates(&mut ws).await?;
+    send_event(&mut ws,json!({"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"stt-default","language":"sv"}},"output":{"voice":"F1"}}}})).await?;
+    expect_event(&mut ws, "session.updated").await?;
+    send_event(&mut ws,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hej"}]}})).await?;
+    send_event(&mut ws, json!({"type":"response.create"})).await?;
+    expect_event(&mut ws, "response.output_audio.delta").await?;
+    let done = expect_event(&mut ws, "response.done").await?;
+    assert_eq!(field(&done, "/response/status"), "completed");
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_and_small_frame_barge_in_each_stop_tts_once() -> Result<()> {
+    let (addr, task) = start_server(AuthConfig::disabled()).await?;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/realtime")).await?;
+    for explicit in [true, false] {
+        send_event(
+            &mut ws,
+            json!({"type":"response.create","response":{"text":"hold open"}}),
+        )
+        .await?;
+        let delta = expect_event(&mut ws, "response.audio.delta").await?;
+        interrupt_tts(&mut ws, explicit).await?;
+        let done = expect_event(&mut ws, "response.done").await?;
+        assert_eq!(field(&done, "/status"), "cancelled");
+        assert!(!field(&delta, "/response_id").is_empty());
+        assert_eq!(field(&done, "/response_id"), field(&delta, "/response_id"));
+        send_event(&mut ws, json!({"type":"input_audio_buffer.clear"})).await?;
+        expect_event(&mut ws, "input_audio_buffer.cleared").await?;
+    }
+    task.abort();
+    Ok(())
+}
+
+async fn reject_bad_updates(ws: &mut Socket) -> Result<()> {
+    for invalid in [
+        json!({"type":"session.update","session":{"vad_threshold":2.0}}),
+        json!({"type":"response.create","response":{"text":"hi","speed":0}}),
+    ] {
+        send_event(ws, invalid).await?;
+        let error = expect_event(ws, "error").await?;
+        assert!(!field(&error, "/error/message").is_empty());
+    }
+    Ok(())
+}
+async fn interrupt_tts(ws: &mut Socket, explicit: bool) -> Result<()> {
+    if explicit {
+        send_event(ws, json!({"type":"response.cancel"})).await?;
+    } else {
+        for _ in 0..4 {
+            ws.send(WsMsg::Binary(f32_to_pcm16le_bytes(&[0.5; 192]).into()))
+                .await?;
+        }
+    }
+    Ok(())
+}
+async fn open_session(addr: std::net::SocketAddr) -> Result<Socket> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/realtime")).await?;
+    assert_eq!(
+        field(&next_event(&mut ws).await?, "/type"),
+        "session.created"
+    );
+    Ok(ws)
+}
+
+#[tokio::test]
+async fn empty_registry_is_live_but_not_ready() -> Result<()> {
+    let state = AppState {
+        registry: Arc::new(EngineRegistry::default()),
+        realtime: RealtimeConfig::default(),
+    };
+    let app = build_router(state, AuthConfig::disabled(), 1024);
+    let ready = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty())?)
+        .await?;
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let health = app
+        .oneshot(Request::get("/healthz").body(Body::empty())?)
+        .await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    Ok(())
 }

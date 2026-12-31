@@ -2,43 +2,49 @@
 # Single local and CI quality-gate entry point for voxd.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "${REPO_ROOT}"
-
-export PATH="${REPO_ROOT}/.tools/bin:${PATH}"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
-    echo "ERROR: required tool '$1' not found in PATH or .tools/bin. Run ./scripts/install-tools.sh." >&2
+    echo "ERROR: required command '$1' not found in PATH." >&2
     exit 2
   fi
 }
 
 require_cmd cargo
 require_cmd rustc
-require_cmd python3
-require_cmd rust-code-analysis-cli
-require_cmd deslop-please
+require_cmd git
+require_cmd ffmpeg
+./scripts/install-tools.sh --verify
 
-echo "==> [1/7] Format check (cargo fmt)"
+if python3 -c 'import tomllib' 2>/dev/null; then
+  python=(python3)
+else
+  require_cmd uv
+  python=(uv run --no-project --python 3.11 python)
+fi
+export PYTHONDONTWRITEBYTECODE=1
+
+echo "==> [1/7] Quality gate self-tests"
+"${python[@]}" -m unittest discover -s scripts
+
+echo "==> [2/7] Rust policy and complexity (cyclomatic <=10, cognitive <=10)"
+"${python[@]}" scripts/check-complexity.py --repository
+
+echo "==> [3/7] Format check (cargo fmt)"
 cargo fmt --all -- --check
 
-echo "==> [2/7] Strict Clippy (cargo clippy --locked --all-targets)"
+echo "==> [4/7] Strict Clippy (cargo clippy --locked --all-targets)"
 cargo clippy --locked --all-targets -- -D warnings
 
-echo "==> [3/7] Unit & integration tests (cargo test --locked --all-targets)"
+echo "==> [5/7] Unit & integration tests (cargo test --locked --all-targets)"
 cargo test --locked --all-targets
 
-echo "==> [4/7] Documentation tests (cargo test --locked --doc)"
+echo "==> [6/7] Documentation tests (cargo test --locked --doc)"
 cargo test --locked --doc
 
-echo "==> [5/7] Complexity gate self-tests (scripts/test_check_complexity.py)"
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "${REPO_ROOT}/scripts/test_check_complexity.py"
-
-echo "==> [6/7] Cyclomatic (<=10) & Cognitive (<=10) complexity (rust-code-analysis-cli)"
-python3 "${REPO_ROOT}/scripts/check-complexity.py" src
-
-echo "==> [7/7] Structural checks (deslop-please: module-cycle, tangle, field-leak, shallow-module)"
-deslop-please --lang rust
+echo "==> [7/7] Structural checks (deslop-please)"
+./scripts/install-tools.sh --verify
+./.tools/bin/deslop-please --lang rust
 
 echo "==> All quality gates PASSED."

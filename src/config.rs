@@ -226,3 +226,21 @@ fn default_supertonic_steps() -> usize {
 fn default_pcm_sample_rate() -> u32 {
     24_000
 }
+
+/// Check both static and per-session turn detection settings.
+///
+/// # Errors
+/// Rejects invalid probabilities or silence windows beyond one minute.
+pub fn validate_turn_tuning(vad: f32, eot: f32, silence_ms: u32) -> crate::error::VoxResult<()> {
+    if !(0.0..=1.0).contains(&vad) || !(0.0..=1.0).contains(&eot) {
+        return Err(crate::error::VoxError::BadRequest(
+            "vad_threshold and eot_threshold must be probabilities in [0, 1]".into(),
+        ));
+    }
+    if !(1..=60_000).contains(&silence_ms) {
+        return Err(crate::error::VoxError::BadRequest(
+            "silence_ms must be between 1 and 60000".into(),
+        ));
+    }
+    Ok(())
+}

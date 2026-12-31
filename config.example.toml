@@ -21,7 +21,8 @@ vad_threshold = 0.5
 eot_threshold = 0.5
 silence_ms = 600
 
-# Optional semantic turn detector (Silero VAD + Smart Turn ONNX).
+# Enable this section for server VAD and barge-in; add Smart Turn for semantic EOT.
+# Otherwise use manual commit or TinyASR end-of-utterance events.
 # [turn_detector]
 # silero_vad_path = "/models/tinyasr/silero_vad.onnx.gz"
 # smart_turn_onnx_path = "/models/smart-turn/smart-turn-v3.2-cpu.onnx"

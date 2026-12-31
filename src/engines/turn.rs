@@ -4,12 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use ndarray::Array3;
+use num_traits::ToPrimitive;
 use ort::session::Session;
 use ort::value::Value;
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 use tracing::info;
 
+use crate::audio::usize_to_f32;
 use crate::config::ThreadingConfig;
 use crate::engines::{build_ort_session, read_maybe_gzip};
 use crate::error::{VoxError, VoxResult};
@@ -22,7 +24,7 @@ const SMART_TURN_MAX_SAMPLES: usize = 16_000 * 8;
 const N_FFT: usize = 400;
 const HOP_LENGTH: usize = 160;
 
-/// Combines pure-Rust Silero VAD (`tinyasr::Vad`) for frame-level speech detection
+/// Combines pure-Rust Silero VAD (`tinyasr::Vad`) on 512-sample frames
 /// with optional Pipecat Smart Turn v3 ONNX (`smart-turn-v3.2-cpu.onnx`) for semantic EOT.
 pub struct HybridTurnDetector {
     vad: Arc<tinyasr::Vad>,
@@ -57,7 +59,7 @@ impl HybridTurnDetector {
         Ok(Self {
             vad: Arc::new(vad),
             smart_turn,
-            mel_filters: Arc::new(build_whisper_mel_filterbank(SMART_TURN_MELS, N_FFT, 16_000)),
+            mel_filters: Arc::new(build_whisper_mel_filterbank()),
         })
     }
 }
@@ -67,8 +69,6 @@ impl TurnDetector for HybridTurnDetector {
         Ok(Box::new(HybridTurnSession {
             vad: self.vad.clone(),
             vad_state: tinyasr::VadState::new(),
-            pending: Vec::with_capacity(VAD_CHUNK * 2),
-            last_prob: 0.0,
             smart_turn: self.smart_turn.clone(),
             mel_filters: self.mel_filters.clone(),
         }))
@@ -78,28 +78,15 @@ impl TurnDetector for HybridTurnDetector {
 struct HybridTurnSession {
     vad: Arc<tinyasr::Vad>,
     vad_state: tinyasr::VadState,
-    pending: Vec<f32>,
-    last_prob: f32,
     smart_turn: Option<Arc<Mutex<Session>>>,
     mel_filters: Arc<Vec<Vec<f32>>>,
 }
 
 impl TurnDetectorSession for HybridTurnSession {
     fn process_vad(&mut self, samples_16k: &[f32]) -> VoxResult<f32> {
-        self.pending.extend_from_slice(samples_16k);
-        let mut max_prob = self.last_prob;
-        let mut processed = 0;
-
-        while let Some(chunk) = self.pending.get(processed..processed + VAD_CHUNK) {
-            let p = self.vad.chunk(&mut self.vad_state, chunk);
-            max_prob = if processed == 0 { p } else { max_prob.max(p) };
-            self.last_prob = p;
-            processed += VAD_CHUNK;
-        }
-        if processed > 0 {
-            self.pending.drain(..processed);
-        }
-        Ok(max_prob)
+        validate_vad_frame(samples_16k)?;
+        let probability = self.vad.chunk(&mut self.vad_state, samples_16k);
+        checked_probability("Silero VAD", probability)
     }
 
     fn evaluate_eot(&mut self, utterance_16k: &[f32]) -> VoxResult<Option<f32>> {
@@ -110,7 +97,7 @@ impl TurnDetectorSession for HybridTurnSession {
             return Ok(None);
         }
 
-        let features = extract_whisper_log_mel(utterance_16k, &self.mel_filters);
+        let features = extract_whisper_log_mel(utterance_16k, &self.mel_filters)?;
         let input_val = Value::from_array(features)
             .map_err(|e| VoxError::Internal(format!("smart-turn input value: {e}")))?;
 
@@ -124,28 +111,55 @@ impl TurnDetectorSession for HybridTurnSession {
             .iter()
             .next()
             .ok_or_else(|| VoxError::Internal("smart-turn returned no output tensors".into()))?;
-        let (_, logits) = first_out
+        let (_, probabilities) = first_out
             .try_extract_tensor::<f32>()
             .map_err(|e| VoxError::Internal(format!("smart-turn extract error: {e}")))?;
-        let raw = logits.first().copied().unwrap_or(0.0);
-        let prob = if (0.0..=1.0).contains(&raw) {
-            raw
-        } else {
-            1.0 / (1.0 + (-raw).exp())
-        };
-        Ok(Some(prob))
+        smart_turn_probability(probabilities).map(Some)
     }
 
     fn reset(&mut self) {
         self.vad_state = tinyasr::VadState::new();
-        self.pending.clear();
-        self.last_prob = 0.0;
     }
 }
 
+fn validate_vad_frame(samples: &[f32]) -> VoxResult<()> {
+    if samples.len() != VAD_CHUNK {
+        return Err(VoxError::BadRequest(format!(
+            "Silero VAD requires {VAD_CHUNK} samples per frame"
+        )));
+    }
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(VoxError::BadRequest(
+            "Silero VAD received non-finite audio".into(),
+        ));
+    }
+    Ok(())
+}
+
+// Smart Turn v3 applies sigmoid inside the ONNX graph.
+fn smart_turn_probability(outputs: &[f32]) -> VoxResult<f32> {
+    let &[probability] = outputs else {
+        return Err(VoxError::Internal(format!(
+            "smart-turn expected one probability, received {}",
+            outputs.len()
+        )));
+    };
+    checked_probability("smart-turn", probability)
+}
+
+fn checked_probability(model: &str, probability: f32) -> VoxResult<f32> {
+    if !(0.0..=1.0).contains(&probability) {
+        return Err(VoxError::Internal(format!(
+            "{model} returned invalid probability {probability}"
+        )));
+    }
+    Ok(probability)
+}
+
 /// Compute Whisper-compatible 80x800 log-mel spectrogram for Smart Turn v3.
-fn extract_whisper_log_mel(audio: &[f32], mel_filters: &[Vec<f32>]) -> Array3<f32> {
-    let padded = pad_or_trim_trailing(audio, SMART_TURN_MAX_SAMPLES);
+fn extract_whisper_log_mel(audio: &[f32], mel_filters: &[Vec<f32>]) -> VoxResult<Array3<f32>> {
+    let mut padded = pad_or_trim_trailing(audio, SMART_TURN_MAX_SAMPLES);
+    normalize_waveform(&mut padded)?;
     let hann = hann_window(N_FFT);
 
     let mut planner = FftPlanner::<f32>::new();
@@ -163,7 +177,7 @@ fn extract_whisper_log_mel(audio: &[f32], mel_filters: &[Vec<f32>]) -> Array3<f3
     }
 
     normalize_log_mel(&mut mel_spec, max_val);
-    mel_spec
+    Ok(mel_spec)
 }
 
 fn pad_or_trim_trailing(audio: &[f32], target_len: usize) -> Vec<f32> {
@@ -178,6 +192,30 @@ fn pad_or_trim_trailing(audio: &[f32], target_len: usize) -> Vec<f32> {
         dst.copy_from_slice(audio);
     }
     padded
+}
+
+// Pipecat normalizes the entire left-padded waveform before Whisper's STFT.
+fn normalize_waveform(samples: &mut [f32]) -> VoxResult<()> {
+    // Accumulate in f64 so a long, nearly constant signal stays near zero.
+    let count = f64::from(usize_to_f32(samples.len()));
+    let mean = samples.iter().copied().map(f64::from).sum::<f64>() / count;
+    let variance = samples
+        .iter()
+        .map(|&s| (f64::from(s) - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let scale = (variance + 1e-7).sqrt();
+    if !scale.is_finite() {
+        return Err(VoxError::BadRequest(
+            "smart-turn received non-finite audio".into(),
+        ));
+    }
+    for sample in samples {
+        *sample = ((f64::from(*sample) - mean) / scale)
+            .to_f32()
+            .ok_or_else(|| VoxError::Internal("smart-turn normalization overflow".into()))?;
+    }
+    Ok(())
 }
 
 fn hann_window(len: usize) -> Vec<f32> {
@@ -196,7 +234,10 @@ fn compute_frame_power(
     power: &mut [f32],
 ) {
     for (i, (slot, &win)) in fft_buf.iter_mut().zip(hann.iter()).enumerate() {
-        let s = padded.get(start + i).copied().unwrap_or(0.0);
+        // Center each window at the hop and reflect at both boundaries.
+        let index = (start + i).abs_diff(N_FFT / 2);
+        let reflected = index.min(2 * (padded.len() - 1) - index);
+        let s = padded.get(reflected).copied().unwrap_or(0.0);
         *slot = Complex::new(s * win, 0.0);
     }
     fft.process(fft_buf);
@@ -230,14 +271,10 @@ fn normalize_log_mel(mel_spec: &mut Array3<f32>, max_val: f32) {
     }
 }
 
-fn build_whisper_mel_filterbank(n_mels: usize, n_fft: usize, sample_rate: u32) -> Vec<Vec<f32>> {
-    let n_bins = n_fft / 2 + 1;
-    let mel_points = mel_hz_points(n_mels, sample_rate);
-    let sr_f32 = u32_to_f32(sample_rate);
-    let fft_f32 = usize_to_f32(n_fft);
-    let fft_freqs: Vec<f32> = (0..n_bins)
-        .map(|i| usize_to_f32(i) * (sr_f32 / fft_f32))
-        .collect();
+fn build_whisper_mel_filterbank() -> Vec<Vec<f32>> {
+    let mel_points = slaney_mel_hz_points();
+    let bin_hz = 16_000.0 / usize_to_f32(N_FFT);
+    let fft_freqs: Vec<f32> = (0..=N_FFT / 2).map(|i| usize_to_f32(i) * bin_hz).collect();
 
     mel_points
         .windows(3)
@@ -245,14 +282,19 @@ fn build_whisper_mel_filterbank(n_mels: usize, n_fft: usize, sample_rate: u32) -
         .collect()
 }
 
-fn mel_hz_points(n_mels: usize, sample_rate: u32) -> Vec<f32> {
-    let hz_to_mel = |hz: f32| 2595.0 * (1.0 + hz / 700.0).log10();
-    let mel_to_hz = |mel: f32| 700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0);
-    let min_mel = hz_to_mel(0.0);
-    let max_mel = hz_to_mel(u32_to_f32(sample_rate) / 2.0);
-    let steps = usize_to_f32(n_mels + 1);
-    (0..n_mels + 2)
-        .map(|i| mel_to_hz(min_mel + (max_mel - min_mel) * usize_to_f32(i) / steps))
+// Whisper uses the Slaney scale: linear to 1 kHz, logarithmic above.
+fn slaney_mel_hz_points() -> Vec<f32> {
+    let log_step = 6.4_f32.ln() / 27.0;
+    let max_mel = 15.0 + 8.0_f32.ln() / log_step;
+    (0..SMART_TURN_MELS + 2)
+        .map(|i| {
+            let mel = max_mel * usize_to_f32(i) / usize_to_f32(SMART_TURN_MELS + 1);
+            if mel <= 15.0 {
+                mel * (1000.0 / 15.0)
+            } else {
+                1000.0 * ((mel - 15.0) * log_step).exp()
+            }
+        })
         .collect()
 }
 
@@ -277,26 +319,54 @@ fn build_triangular_filter(tri: &[f32], fft_freqs: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn usize_to_f32(v: usize) -> f32 {
-    v as f32
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn u32_to_f32(v: u32) -> f32 {
-    v as f32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn whisper_log_mel_has_expected_shape() {
-        let filters = build_whisper_mel_filterbank(SMART_TURN_MELS, N_FFT, 16_000);
-        let audio = vec![0.1_f32; 16_000];
-        let mel = extract_whisper_log_mel(&audio, &filters);
+    fn vad_rejects_partial_or_multiple_frames_instead_of_reusing_probabilities() {
+        assert!(validate_vad_frame(&[0.0; 511]).is_err());
+        assert!(validate_vad_frame(&[0.0; 1024]).is_err());
+        assert!(validate_vad_frame(&[f32::NAN; 512]).is_err());
+        assert!(validate_vad_frame(&[0.0; 512]).is_ok());
+    }
+
+    #[test]
+    fn smart_turn_requires_one_sigmoid_probability() -> VoxResult<()> {
+        assert!(smart_turn_probability(&[]).is_err());
+        assert!(smart_turn_probability(&[0.0, 0.5]).is_err());
+        for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.1] {
+            assert!(smart_turn_probability(&[invalid]).is_err());
+        }
+        assert!((smart_turn_probability(&[0.75])? - 0.75).abs() < f32::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn smart_turn_features_match_whisper_reference() -> Result<()> {
+        let filters = build_whisper_mel_filterbank();
+        let audio = vec![0.125_f32; 16_000];
+        let mel = extract_whisper_log_mel(&audio, &filters)?;
         assert_eq!(mel.shape(), &[1, 80, 800]);
         assert!(mel.iter().all(|v| v.is_finite()));
+
+        // transformers 4.57.3 WhisperFeatureExtractor(chunk_length=8,
+        // do_normalize=True), 7 s of zeros followed by 1 s at 0.125.
+        for (band, frame, expected) in [
+            (0, 0, 1.387_606),
+            (5, 699, 0.850_905),
+            (20, 700, 1.096_771),
+            (79, 701, 0.174_012),
+            (0, 799, 1.810_155),
+        ] {
+            let actual = mel
+                .get((0, band, frame))
+                .ok_or_else(|| anyhow::anyhow!("missing feature"))?;
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "band {band} frame {frame}: {actual}"
+            );
+        }
+        Ok(())
     }
 }

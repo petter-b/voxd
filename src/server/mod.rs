@@ -7,7 +7,6 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{get, post};
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{AuthConfig, require_bearer_auth};
@@ -33,7 +32,6 @@ pub fn build_router(state: AppState, auth: AuthConfig, max_body_bytes: usize) ->
         .route("/readyz", get(rest::readyz))
         .merge(api_routes)
         .layer(DefaultBodyLimit::max(max_body_bytes))
-        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

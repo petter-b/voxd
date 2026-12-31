@@ -1,9 +1,0 @@
-# Intentional test-only exceptions: test assertions and setup failures are not
-# the same contract as production error handling. Production code under src/
-# remains strictly denied by [lints.clippy] in Cargo.toml.
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-panic-in-tests = true
-allow-indexing-slicing-in-tests = true
-allow-dbg-in-tests = true
-allow-print-in-tests = true

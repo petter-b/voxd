@@ -1,21 +1,23 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use ndarray::{Array1, Array2};
 use ort::session::Session;
 use ort::value::Value;
 use serde::Deserialize;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::audio::split_text_chunks;
 use crate::config::ThreadingConfig;
-use crate::engines::build_ort_session;
+use crate::engines::{
+    ASSET_BYTES, build_ort_session, check_mono_output, load_json, load_voices, normalize_language,
+    read_asset, resolve_voice, stream_synthesis,
+};
 use crate::error::{VoxError, VoxResult};
 use crate::traits::{AudioChunk, AudioChunkStream, SynthesizeRequest, TtsEngine};
 
@@ -37,7 +39,7 @@ struct KokoroTokenizerModel {
 pub struct KokoroOnnxEngine {
     alias: String,
     vocab: HashMap<char, i64>,
-    voices: BTreeMap<String, Vec<f32>>,
+    voices: BTreeMap<String, Arc<[f32]>>,
     default_voice: String,
     espeak_bin: String,
     session: Arc<Mutex<Session>>,
@@ -45,11 +47,10 @@ pub struct KokoroOnnxEngine {
 
 struct KokoroChunkContext {
     vocab: HashMap<char, i64>,
-    voice_table: Vec<f32>,
+    voice_table: Arc<[f32]>,
     espeak_bin: String,
     espeak_voice: &'static str,
     speed: f32,
-    session: Arc<Mutex<Session>>,
 }
 
 impl KokoroOnnxEngine {
@@ -67,7 +68,8 @@ impl KokoroOnnxEngine {
         threading: &ThreadingConfig,
     ) -> Result<Self> {
         let vocab = load_vocab(tokenizer_path)?;
-        let voices = load_voices(voices_dir)?;
+        let voices = load_voices(voices_dir, "bin", read_voice_pack)?;
+        resolve_voice(&voices, None, &default_voice)?;
         let session = build_ort_session(model_path, threading)?;
 
         info!(
@@ -85,33 +87,10 @@ impl KokoroOnnxEngine {
             session: Arc::new(Mutex::new(session)),
         })
     }
-
-    fn resolve_voice(&self, requested: Option<&str>) -> VoxResult<(String, Vec<f32>)> {
-        let name = requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.default_voice);
-        if let Some(v) = self.voices.get(name) {
-            return Ok((name.to_string(), v.clone()));
-        }
-        if let Some((k, v)) = self
-            .voices
-            .get_key_value(&self.default_voice)
-            .or_else(|| self.voices.iter().next())
-        {
-            return Ok((k.clone(), v.clone()));
-        }
-        Err(VoxError::NotFound(format!(
-            "Kokoro voice '{name}' not found"
-        )))
-    }
 }
 
 fn load_vocab(tokenizer_path: &Path) -> Result<HashMap<char, i64>> {
-    let raw = std::fs::read_to_string(tokenizer_path)
-        .with_context(|| format!("failed reading {}", tokenizer_path.display()))?;
-    let tok: KokoroTokenizer =
-        serde_json::from_str(&raw).context("failed parsing Kokoro tokenizer.json")?;
+    let tok: KokoroTokenizer = load_json(tokenizer_path)?;
     let mut vocab = HashMap::with_capacity(tok.model.vocab.len());
     for (k, v) in tok.model.vocab {
         let mut chars = k.chars();
@@ -119,45 +98,58 @@ fn load_vocab(tokenizer_path: &Path) -> Result<HashMap<char, i64>> {
             vocab.insert(c, v);
         }
     }
+    ensure!(
+        !vocab.is_empty() && vocab.values().all(|id| *id >= 0),
+        "invalid Kokoro vocabulary"
+    );
     Ok(vocab)
 }
 
-fn load_voices(voices_dir: &Path) -> Result<BTreeMap<String, Vec<f32>>> {
-    let mut voices = BTreeMap::new();
-    for entry in std::fs::read_dir(voices_dir)
-        .with_context(|| format!("failed reading Kokoro voices {}", voices_dir.display()))?
-    {
-        let path = entry?.path();
-        if let Some((stem, floats)) = read_voice_pack(&path)? {
-            voices.insert(stem, floats);
-        }
-    }
-    if voices.is_empty() {
-        bail!(
-            "no Kokoro voice .bin packs found in {}",
-            voices_dir.display()
-        );
-    }
-    Ok(voices)
+fn read_voice_pack(path: &Path) -> Result<Arc<[f32]>> {
+    let raw = read_asset(path, ASSET_BYTES)?;
+    ensure!(
+        !raw.is_empty() && raw.len().is_multiple_of(STYLE_DIM * size_of::<f32>()),
+        "expected whole Kokoro style vectors of {STYLE_DIM} floats"
+    );
+    let (values, _) = raw.as_chunks::<4>();
+    let floats: Vec<_> = values.iter().copied().map(f32::from_le_bytes).collect();
+    ensure!(
+        floats.iter().all(|x| x.is_finite()),
+        "non-finite Kokoro style vector"
+    );
+    Ok(floats.into())
 }
 
-fn read_voice_pack(path: &Path) -> Result<Option<(String, Vec<f32>)>> {
-    if path.extension().and_then(|e| e.to_str()) != Some("bin") {
-        return Ok(None);
-    }
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return Ok(None);
+// Kokoro voice prefix, language tag, eSpeak NG voice.
+const KOKORO_LANGUAGES: &[(char, &str, &str)] = &[
+    ('a', "en", "en-us"),
+    ('b', "en-gb", "en-gb"),
+    ('j', "ja", "ja"),
+    ('z', "zh", "cmn"),
+    ('e', "es", "es"),
+    ('f', "fr", "fr-fr"),
+    ('h', "hi", "hi"),
+    ('i', "it", "it"),
+    ('p', "pt", "pt-br"),
+];
+
+fn espeak_language(voice: &str, requested: Option<&str>) -> VoxResult<&'static str> {
+    let Some(language) = requested else {
+        return Ok(KOKORO_LANGUAGES
+            .iter()
+            .find(|(prefix, _, _)| voice.starts_with(*prefix))
+            .map_or("en-us", |(_, _, espeak)| *espeak));
     };
-    let raw = std::fs::read(path)?;
-    if raw.len() < STYLE_DIM * 4 || raw.len() % 4 != 0 {
-        return Ok(None);
+    let tag = normalize_language(language)?;
+    if tag == "en-gb" || (tag == "en" && voice.starts_with('b')) {
+        return Ok("en-gb");
     }
-    let floats: Vec<f32> = raw
-        .chunks_exact(4)
-        .filter_map(|b| <[u8; 4]>::try_from(b).ok())
-        .map(f32::from_le_bytes)
-        .collect();
-    Ok(Some((stem.to_string(), floats)))
+    let base = tag.split_once('-').map_or(tag.as_str(), |(base, _)| base);
+    KOKORO_LANGUAGES
+        .iter()
+        .find(|(_, code, _)| *code == base)
+        .map(|(_, _, espeak)| *espeak)
+        .ok_or_else(|| VoxError::BadRequest(format!("unsupported Kokoro language '{language}'")))
 }
 
 #[async_trait]
@@ -175,36 +167,29 @@ impl TtsEngine for KokoroOnnxEngine {
     }
 
     async fn synthesize_stream(&self, req: SynthesizeRequest) -> VoxResult<AudioChunkStream> {
-        let (voice_name, voice_table) = self.resolve_voice(req.voice.as_deref())?;
+        let (voice_name, voice_table) =
+            resolve_voice(&self.voices, req.voice.as_deref(), &self.default_voice)?;
         let ctx = KokoroChunkContext {
             vocab: self.vocab.clone(),
-            voice_table,
+            voice_table: Arc::clone(voice_table),
             espeak_bin: self.espeak_bin.clone(),
-            espeak_voice: if voice_name.starts_with('b') {
-                "en-gb"
-            } else {
-                "en-us"
-            },
+            espeak_voice: espeak_language(voice_name, req.language.as_deref())?,
             speed: req.speed,
-            session: self.session.clone(),
         };
         let chunks = split_text_chunks(&req.text, 220);
-
-        let (tx, rx) = mpsc::channel::<VoxResult<AudioChunk>>(4);
-        tokio::task::spawn_blocking(move || {
-            for chunk_text in chunks {
-                let res = synthesize_chunk(&ctx, &chunk_text);
-                if tx.blocking_send(res).is_err() {
-                    break;
-                }
-            }
-        });
-
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(stream_synthesis(
+            Arc::clone(&self.session),
+            chunks,
+            move |session, text| synthesize_chunk(session, &ctx, &text),
+        ))
     }
 }
 
-fn synthesize_chunk(ctx: &KokoroChunkContext, chunk_text: &str) -> VoxResult<AudioChunk> {
+fn synthesize_chunk(
+    session: &mut Session,
+    ctx: &KokoroChunkContext,
+    chunk_text: &str,
+) -> VoxResult<AudioChunk> {
     let phonemes = phonemize_espeak(&ctx.espeak_bin, ctx.espeak_voice, chunk_text)?;
     let tokens = encode_phonemes(&phonemes, &ctx.vocab);
     if tokens.len() <= 2 {
@@ -217,7 +202,7 @@ fn synthesize_chunk(ctx: &KokoroChunkContext, chunk_text: &str) -> VoxResult<Aud
     let style_slice = select_style_vector(&ctx.voice_table, tokens.len() - 2)?;
     let (input_ids_val, style_val, speed_val) =
         build_kokoro_inputs(tokens, style_slice, ctx.speed)?;
-    let wav = run_kokoro_session(&ctx.session, &input_ids_val, &style_val, &speed_val)?;
+    let wav = run_kokoro_session(session, &input_ids_val, &style_val, &speed_val)?;
     Ok(AudioChunk {
         samples: wav,
         sample_rate: KOKORO_SAMPLE_RATE,
@@ -249,15 +234,12 @@ fn build_kokoro_inputs(
 }
 
 fn run_kokoro_session(
-    session: &Mutex<Session>,
+    session: &mut Session,
     input_ids_val: &ort::value::Tensor<i64>,
     style_val: &ort::value::Tensor<f32>,
     speed_val: &ort::value::Tensor<f32>,
 ) -> VoxResult<Vec<f32>> {
-    let mut guard = session
-        .lock()
-        .map_err(|_| VoxError::Internal("kokoro session mutex poisoned".into()))?;
-    let outputs = guard
+    let outputs = session
         .run(ort::inputs! {
             "input_ids" => input_ids_val,
             "style" => style_val,
@@ -269,9 +251,10 @@ fn run_kokoro_session(
         .iter()
         .next()
         .ok_or_else(|| VoxError::Internal("kokoro returned no output tensors".into()))?;
-    let (_, wav) = first_out
+    let (shape, wav) = first_out
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("kokoro output extract: {e}")))?;
+    check_mono_output(shape, wav)?;
     Ok(wav.to_vec())
 }
 
@@ -301,7 +284,7 @@ fn select_style_vector(voice_table: &[f32], token_count: usize) -> VoxResult<&[f
 
 fn phonemize_espeak(espeak_bin: &str, voice: &str, text: &str) -> VoxResult<String> {
     let output = Command::new(espeak_bin)
-        .args(["-q", "--ipa", "-v", voice, text])
+        .args(["-q", "--ipa", "-v", voice, "--", text])
         .output()
         .map_err(|e| {
             VoxError::Unavailable(format!(
@@ -318,4 +301,32 @@ fn phonemize_espeak(espeak_bin: &str, voice: &str, text: &str) -> VoxResult<Stri
     }
     let ipa = String::from_utf8_lossy(&output.stdout);
     Ok(ipa.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::tests::write_gzip;
+
+    #[test]
+    fn phonemizer_uses_explicit_language_before_voice_prefix() -> Result<()> {
+        assert_eq!(espeak_language("bf_emma", None)?, "en-gb");
+        assert_eq!(espeak_language("bf_emma", Some("EN_us"))?, "en-us");
+        assert_eq!(espeak_language("af_heart", Some("en-GB"))?, "en-gb");
+        assert_eq!(espeak_language("af_heart", Some("fr-FR"))?, "fr-fr");
+        assert!(espeak_language("af_heart", Some("zz")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_voice_pack_requires_complete_style_vectors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("af_heart.bin.gz");
+        write_gzip(&file, &[0; 1024])?;
+        let voices = load_voices(dir.path(), "bin", read_voice_pack)?;
+        assert_eq!(resolve_voice(&voices, None, "af_heart")?.1.len(), 256);
+        write_gzip(&file, &[0; 1028])?;
+        assert!(load_voices(dir.path(), "bin", read_voice_pack).is_err());
+        Ok(())
+    }
 }

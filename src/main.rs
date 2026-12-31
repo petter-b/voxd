@@ -28,7 +28,7 @@ struct Cli {
     bind: Option<String>,
 
     /// Bearer token required on /v1/* endpoints. Leave unset only for local dev.
-    #[arg(long, env = "VOXD_API_KEY")]
+    #[arg(long, env = "VOXD_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     /// Emit JSON-formatted logs (recommended in containers).
@@ -41,6 +41,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_tracing(cli.log_json);
 
+    anyhow::ensure!(
+        !cli.api_key
+            .as_deref()
+            .is_some_and(|key| key.trim().is_empty()),
+        "VOXD_API_KEY must not be blank"
+    );
     let cfg = Config::from_file(&cli.config)?;
     let bind_str = cli.bind.unwrap_or_else(|| cfg.server.bind.clone());
     let addr: SocketAddr = bind_str

@@ -1,20 +1,23 @@
+use num_traits::ToPrimitive;
 use std::io::Cursor;
+mod compressed;
+/// Accepted sample rates (Hz) for PCM speech output, including upstream headers.
+pub(crate) const SPEECH_SAMPLE_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+const MAX_AUDIO_SECONDS: u32 = 1800;
 
 use crate::error::{VoxError, VoxResult};
 
-/// Decode WAV (16/24/32-bit int or 32-bit float) into mono `f32` samples at 16 kHz.
+/// Decode WAV or compressed audio into mono `f32` samples at 16 kHz.
 ///
 /// # Errors
-/// Returns [`VoxError::BadRequest`] if the input is not a valid `RIFF`/`WAVE` stream.
+/// Returns [`VoxError::BadRequest`] for invalid audio or clips over 30 minutes.
 pub fn decode_audio_to_16k_mono(bytes: &[u8]) -> VoxResult<Vec<f32>> {
     let is_riff = bytes.get(0..4) == Some(b"RIFF");
     let is_wave = bytes.get(8..12) == Some(b"WAVE");
     if is_riff && is_wave {
         decode_wav_to_16k_mono(bytes)
     } else {
-        Err(VoxError::BadRequest(
-            "unsupported audio container: expected RIFF/WAVE (.wav) audio".to_string(),
-        ))
+        compressed::decode_compressed_audio(bytes)
     }
 }
 
@@ -31,7 +34,21 @@ pub fn decode_wav_to_16k_mono(bytes: &[u8]) -> VoxResult<Vec<f32>> {
         return Err(VoxError::BadRequest("WAV has 0 channels".to_string()));
     }
 
+    if !(8_000..=384_000).contains(&spec.sample_rate)
+        || reader.duration() > MAX_AUDIO_SECONDS * spec.sample_rate
+        || reader.duration() == 0
+    {
+        return Err(VoxError::BadRequest("invalid WAV rate or duration".into()));
+    }
     let raw_samples = read_wav_samples(&mut reader, spec)?;
+    if raw_samples
+        .iter()
+        .any(|sample| !sample.is_finite() || sample.abs() > 1.0)
+    {
+        return Err(VoxError::BadRequest(
+            "invalid normalized WAV samples".into(),
+        ));
+    }
     let mono = downmix_to_mono(raw_samples, spec.channels);
     if spec.sample_rate == 16_000 {
         Ok(mono)
@@ -54,7 +71,14 @@ fn read_wav_samples(
             let scale = f64::from(1_u32 << shift);
             reader
                 .samples::<i32>()
-                .map(|r| r.map(|s| f64_to_f32((f64::from(s) / scale).clamp(-1.0, 1.0))))
+                .map(|r| {
+                    r.map(|s| {
+                        (f64::from(s) / scale)
+                            .clamp(-1.0, 1.0)
+                            .to_f32()
+                            .unwrap_or_default()
+                    })
+                })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| VoxError::BadRequest(format!("WAV int decode error: {e}")))
         }
@@ -138,12 +162,15 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
         return input.to_vec();
     }
     let ratio = f64::from(from_rate) / f64::from(to_rate);
-    let out_len = f64_to_usize_nonneg((usize_to_f64(input.len()) / ratio).round()).max(1);
+    let out_len = ((input.len().to_f64().unwrap_or_default() / ratio).round())
+        .to_usize()
+        .unwrap_or_default()
+        .max(1);
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let src_pos = usize_to_f64(i) * ratio;
-        let idx = f64_to_usize_nonneg(src_pos.floor());
-        let frac = f64_to_f32(src_pos - src_pos.floor());
+        let src_pos = i.to_f64().unwrap_or_default() * ratio;
+        let idx = src_pos.to_usize().unwrap_or_default();
+        let frac = src_pos.fract().to_f32().unwrap_or_default();
         let a = input.get(idx).copied().unwrap_or(0.0);
         let b = input.get(idx + 1).copied().unwrap_or(a);
         out.push(a + (b - a) * frac);
@@ -187,7 +214,10 @@ fn append_oversized_segment(
     limit: usize,
 ) {
     for word in segment.split_whitespace() {
-        append_piece(chunks, current, word, limit);
+        let chars: Vec<_> = word.chars().collect();
+        for part in chars.chunks(limit) {
+            append_piece(chunks, current, &part.iter().collect::<String>(), limit);
+        }
     }
 }
 
@@ -203,29 +233,23 @@ fn append_piece(chunks: &mut Vec<String>, current: &mut String, piece: &str, lim
     current.push_str(piece);
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn sample_f32_to_i16(sample: f32) -> i16 {
-    // Clamped to [-1.0, 1.0], so scaled value is guaranteed in [-32767.0, 32767.0].
-    (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+    (sample.clamp(-1.0, 1.0) * 32_767.0)
+        .round()
+        .to_i16()
+        .unwrap_or_default()
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn f64_to_f32(v: f64) -> f32 {
-    v as f32
+/// Convert tensor dimensions to model precision for floating-point arithmetic.
+pub(crate) fn usize_to_f32(value: usize) -> f32 {
+    value.to_f32().unwrap_or_default()
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn usize_to_f64(v: usize) -> f64 {
-    v as f64
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn f64_to_usize_nonneg(v: f64) -> usize {
-    if !v.is_finite() || v <= 0.0 {
-        0
-    } else {
-        v as usize
-    }
+/// Audio duration in seconds at the supplied PCM sample rate.
+pub(crate) fn sample_count_to_secs(samples: usize, sample_rate: u32) -> f32 {
+    (samples.to_f64().unwrap_or_default() / f64::from(sample_rate.max(1)))
+        .to_f32()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -233,14 +257,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_wav_and_resample() {
+    fn roundtrip_wav_and_resample() -> VoxResult<()> {
         let samples: Vec<f32> = (0..2400_u16)
             .map(|i| (f32::from(i) * 0.05).sin() * 0.5)
             .collect();
-        let wav = encode_wav_pcm16(&samples, 24_000).unwrap();
-        let decoded = decode_audio_to_16k_mono(&wav).unwrap();
+        let wav = encode_wav_pcm16(&samples, 24_000)?;
+        let decoded = decode_audio_to_16k_mono(&wav)?;
         assert_eq!(decoded.len(), 1600);
         assert!(decoded.iter().any(|&s| s.abs() > 0.2));
+        Ok(())
     }
 
     #[test]

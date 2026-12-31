@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::error::VoxResult;
+use crate::error::{VoxError, VoxResult};
 
 /// A transcribed word with timestamps (seconds).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -28,6 +28,8 @@ pub struct TranscriptionResult {
 pub struct TranscribeOptions {
     pub language: Option<String>,
     pub prompt: Option<String>,
+    /// Request word timestamps and language metadata when available.
+    pub verbose: bool,
 }
 
 /// Live streaming STT event emitted as audio chunks are pushed.
@@ -64,6 +66,11 @@ pub trait SttStream: Send {
 pub trait SttEngine: Send + Sync {
     fn id(&self) -> &str;
 
+    /// Whether a live stream can signal end of utterance without a separate VAD.
+    fn supports_eou(&self) -> bool {
+        false
+    }
+
     fn supported_languages(&self) -> Vec<String>;
 
     /// Transcribe a complete 16 kHz mono `f32` audio buffer.
@@ -75,6 +82,20 @@ pub trait SttEngine: Send + Sync {
         samples_16k: Vec<f32>,
         opts: TranscribeOptions,
     ) -> VoxResult<TranscriptionResult>;
+
+    /// Forward incremental transcript text while processing an uploaded clip.
+    /// Batch engines only return the final transcript.
+    ///
+    /// # Errors
+    /// Returns an error if transcription or the upstream stream fails.
+    async fn transcribe_with_deltas(
+        &self,
+        samples_16k: Vec<f32>,
+        opts: TranscribeOptions,
+        _deltas: tokio::sync::mpsc::Sender<String>,
+    ) -> VoxResult<TranscriptionResult> {
+        self.transcribe(samples_16k, opts).await
+    }
 
     /// Create a live streaming STT session if supported by this engine.
     ///
@@ -155,4 +176,32 @@ pub trait TurnDetector: Send + Sync {
     /// # Errors
     /// Returns an error if session state cannot be initialized.
     fn create_session(&self) -> VoxResult<Box<dyn TurnDetectorSession>>;
+}
+
+impl SynthesizeRequest {
+    /// Validate synthesis limits before starting REST or realtime inference.
+    ///
+    /// # Errors
+    /// Rejects empty or oversized input and speeds outside the speech API range.
+    pub fn validate(&self) -> VoxResult<()> {
+        if self.text.trim().is_empty() || self.text.chars().count() > 4096 {
+            return Err(VoxError::BadRequest(
+                "input must contain 1–4096 characters of nonblank text".into(),
+            ));
+        }
+        validate_speed(self.speed)
+    }
+}
+
+/// Validate speech speed in both session updates and synthesis requests.
+///
+/// # Errors
+/// Returns a bad request for nonfinite or out-of-range speeds.
+pub fn validate_speed(speed: f32) -> VoxResult<()> {
+    if !(0.25..=4.0).contains(&speed) {
+        return Err(VoxError::BadRequest(
+            "speed must be between 0.25 and 4.0".into(),
+        ));
+    }
+    Ok(())
 }

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Enforce separate cyclomatic and cognitive complexity limits via rust-code-analysis-cli.
 
+Pass --repository to check Rust policy and complexity across the repository, including tests.
+
 Rules:
 - Every .rs file under the target directory (default: src/) must be parsed with zero
   tree-sitter ERROR nodes and matched one-to-one by canonical source identity in the
@@ -23,10 +25,9 @@ Rules:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
-import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,20 +41,11 @@ class ReportError(ValueError):
     """Raised when a rust-code-analysis report is malformed or incomplete."""
 
 
-def find_rca_bin(repo_root: Path) -> str:
-    local = repo_root / ".tools" / "bin" / "rust-code-analysis-cli"
-    if local.is_file() and os.access(local, os.X_OK):
-        return str(local)
-    env_bin = os.environ.get("RCA_BIN")
-    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
-        return env_bin
-    found = shutil.which("rust-code-analysis-cli")
-    if found:
-        return found
-    sys.stderr.write(
-        "ERROR: rust-code-analysis-cli not found. Run ./scripts/install-tools.sh first.\n"
-    )
-    sys.exit(2)
+def verified_rca_bin(repo_root: Path) -> str:
+    installer = repo_root / "scripts" / "install-tools.sh"
+    if subprocess.run([str(installer), "--verify"], check=False).returncode:
+        sys.exit(2)
+    return str(repo_root / ".tools" / "bin" / "rust-code-analysis-cli")
 
 
 def collect_rs_files(target: Path) -> list[Path]:
@@ -62,9 +54,9 @@ def collect_rs_files(target: Path) -> list[Path]:
     return sorted(p.resolve() for p in target.rglob("*.rs") if p.is_file())
 
 
-def check_parse_errors(rca_bin: str, target: Path, cwd: Path) -> None:
+def check_parse_errors(rca_bin: str, paths: list[str], cwd: Path) -> None:
     proc = subprocess.run(
-        [rca_bin, "-f", "ERROR", "-p", str(target)],
+        [rca_bin, "-f", "ERROR", *paths],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -221,26 +213,38 @@ def validate_reports(
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Check Rust complexity limits.")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("target", nargs="?", type=Path, default=Path("src"))
+    scope.add_argument("--repository", action="store_true", help="Check all Rust files and lint policy")
+    args = parser.parse_args()
+
     repo_root = Path(__file__).resolve().parent.parent
-    target_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("src")
-    target_path = target_arg if target_arg.is_absolute() else (repo_root / target_arg)
-    if not target_path.exists():
-        sys.stderr.write(f"ERROR: target path does not exist: {target_path}\n")
-        return 2
+    rca_bin = verified_rca_bin(repo_root)
+    if args.repository:
+        from rust_policy import config_violations, repository_sources, source_violations
 
-    rca_bin = find_rca_bin(repo_root)
-    expected_files = collect_rs_files(target_path)
+        expected_files = repository_sources(repo_root)
+    else:
+        expected_files = collect_rs_files(repo_root / args.target)
     if not expected_files:
-        sys.stderr.write(f"ERROR: no .rs files found under {target_path}\n")
+        sys.stderr.write("ERROR: no .rs files found for analysis\n")
         return 2
 
-    # 1. Fail on any tree-sitter parse error.
-    check_parse_errors(rca_bin, target_path, repo_root)
+    paths = [arg for path in expected_files for arg in ("-p", str(path))]
+    check_parse_errors(rca_bin, paths, repo_root)
+    if args.repository:
+        errors = config_violations(repo_root)
+        for path in expected_files:
+            errors.extend(source_violations(path, rca_bin))
+        if errors:
+            print("Rust policy violations:", *errors, sep="\n", file=sys.stderr)
+            return 1
 
-    # 2. Generate JSON metrics report and validate 1:1 source coverage + metrics.
+    # Generate JSON metrics report and validate 1:1 source coverage + metrics.
     with tempfile.TemporaryDirectory(prefix="voxd-rca-") as tmpdir:
         proc = subprocess.run(
-            [rca_bin, "-m", "-O", "json", "-o", tmpdir, "-p", str(target_path)],
+            [rca_bin, "-m", "-O", "json", "-o", tmpdir, *paths],
             cwd=repo_root,
             capture_output=True,
             text=True,

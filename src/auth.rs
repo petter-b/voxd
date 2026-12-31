@@ -6,7 +6,7 @@ use subtle::ConstantTimeEq;
 
 use crate::error::VoxError;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AuthConfig {
     /// When `Some`, every API request (except `/healthz` and `/readyz`) must present
     /// `Authorization: Bearer <token>`.
@@ -21,9 +21,8 @@ impl AuthConfig {
 
     #[must_use]
     pub fn with_bearer_token(token: impl Into<String>) -> Self {
-        let t = token.into();
         Self {
-            bearer_token: (!t.is_empty()).then_some(t),
+            bearer_token: Some(token.into()),
         }
     }
 
@@ -37,6 +36,9 @@ impl AuthConfig {
         let Some(expected) = self.bearer_token.as_deref() else {
             return true;
         };
+        if expected.trim().is_empty() {
+            return false;
+        }
         let Some(val) = header_val else {
             return false;
         };
@@ -81,6 +83,13 @@ mod tests {
         assert!(!auth.verify_header(Some("Bearer wrong")));
         assert!(!auth.verify_header(Some("Basic secret-token-123")));
         assert!(!auth.verify_header(None));
+    }
+
+    #[test]
+    fn blank_configured_token_fails_closed() {
+        let auth = AuthConfig::with_bearer_token("");
+        assert!(!auth.verify_header(None));
+        assert!(!auth.verify_header(Some("Bearer ")));
     }
 
     #[test]
