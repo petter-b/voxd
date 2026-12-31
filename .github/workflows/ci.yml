@@ -23,7 +23,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .tools
-          key: voxd-tools-${{ runner.os }}-${{ runner.arch }}-deslop-0.3.0-rca-50f61cd7
+          key: voxd-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'tools/rust-code-analysis.Cargo.lock', 'scripts/install-tools.sh') }}
       - name: Provision pinned repo-local tools
         run: ./scripts/install-tools.sh
       - name: Run unified quality gates

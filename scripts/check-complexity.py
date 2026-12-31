@@ -3,7 +3,10 @@
 
 Rules:
 - Every .rs file under the target directory (default: src/) must be parsed with zero
-  tree-sitter ERROR nodes and present in the JSON report.
+  tree-sitter ERROR nodes and matched one-to-one by canonical source identity in the
+  JSON report (rejecting missing, duplicate, or unexpected source identities).
+- All metric values must be finite numbers (rejecting bool, NaN, Infinity, -Infinity,
+  strings, None, etc.).
 - Cyclomatic complexity (McCabe, own function/closure):
     rust-code-analysis reports `cyclomatic.sum` = own + sum(direct_child.cyclomatic.sum).
     Because every closure has base cyclomatic = 1.0 (even trivial `|e| ...` mappers),
@@ -14,12 +17,14 @@ Rules:
     For a function containing anonymous closures (`<anonymous>`), the closures' cognitive
     complexity rolls into the enclosing function so complexity cannot be hidden in
     anonymous closures; named nested `fn` items are evaluated independently.
-- Any missing tool, parse error, missing file, or malformed JSON fails the gate.
+- Any missing tool, parse error, incomplete/duplicate/unexpected report, or malformed
+  JSON fails the gate.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -29,6 +34,10 @@ from pathlib import Path
 
 MAX_CYCLOMATIC = 10.0
 MAX_COGNITIVE = 10.0
+
+
+class ReportError(ValueError):
+    """Raised when a rust-code-analysis report is malformed or incomplete."""
 
 
 def find_rca_bin(repo_root: Path) -> str:
@@ -49,8 +58,8 @@ def find_rca_bin(repo_root: Path) -> str:
 
 def collect_rs_files(target: Path) -> list[Path]:
     if target.is_file():
-        return [target] if target.suffix == ".rs" else []
-    return sorted(p for p in target.rglob("*.rs") if p.is_file())
+        return [target.resolve()] if target.suffix == ".rs" else []
+    return sorted(p.resolve() for p in target.rglob("*.rs") if p.is_file())
 
 
 def check_parse_errors(rca_bin: str, target: Path, cwd: Path) -> None:
@@ -76,13 +85,25 @@ def check_parse_errors(rca_bin: str, target: Path, cwd: Path) -> None:
 def extract_metric(space: dict, metric_name: str, field: str, source_file: str) -> float:
     metrics = space.get("metrics")
     if not isinstance(metrics, dict) or metric_name not in metrics:
-        raise ValueError(f"{source_file}: missing metric '{metric_name}' on {space.get('name')}")
-    val = metrics[metric_name].get(field)
-    if not isinstance(val, (int, float)):
-        raise ValueError(
-            f"{source_file}: non-numeric {metric_name}.{field} on {space.get('name')}: {val!r}"
+        raise ReportError(
+            f"{source_file}: missing metric '{metric_name}' on {space.get('name')}"
         )
-    return float(val)
+    metric_obj = metrics[metric_name]
+    if not isinstance(metric_obj, dict) or field not in metric_obj:
+        raise ReportError(
+            f"{source_file}: missing field '{metric_name}.{field}' on {space.get('name')}"
+        )
+    val = metric_obj[field]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ReportError(
+            f"{source_file}: invalid {metric_name}.{field} on {space.get('name')}: {val!r}"
+        )
+    num = float(val)
+    if not math.isfinite(num):
+        raise ReportError(
+            f"{source_file}: non-finite {metric_name}.{field} on {space.get('name')}: {val!r}"
+        )
+    return num
 
 
 def evaluate_space(
@@ -96,7 +117,7 @@ def evaluate_space(
     name = str(space.get("name", "<unknown>"))
     children = space.get("spaces")
     if not isinstance(children, list):
-        raise ValueError(f"{source_file}: malformed 'spaces' list on {name}")
+        raise ReportError(f"{source_file}: malformed 'spaces' list on {name}")
 
     cyc_sum = extract_metric(space, "cyclomatic", "sum", source_file)
     cog_sum = extract_metric(space, "cognitive", "sum", source_file)
@@ -108,7 +129,7 @@ def evaluate_space(
     next_chain = parent_chain + [name] if kind == "function" else parent_chain
     for child in children:
         if not isinstance(child, dict):
-            raise ValueError(f"{source_file}: non-dict child space under {name}")
+            raise ReportError(f"{source_file}: non-dict child space under {name}")
         c_cyc, c_cog, c_fns = evaluate_space(child, source_file, violations, next_chain)
         child_cyc_total += c_cyc
         if child.get("kind") == "function" and child.get("name") != "<anonymous>":
@@ -124,8 +145,13 @@ def evaluate_space(
         end = space.get("end_line", "?")
         qual = "::".join(next_chain)
 
+        if not (math.isfinite(own_cyc) and math.isfinite(eff_cog)):
+            raise ReportError(
+                f"{source_file}:{start}-{end} {qual}: non-finite aggregated metric "
+                f"(own_cyc={own_cyc}, eff_cog={eff_cog})"
+            )
         if own_cyc < 0 or eff_cog < 0:
-            raise ValueError(
+            raise ReportError(
                 f"{source_file}:{start}-{end} {qual}: negative aggregated metric "
                 f"(own_cyc={own_cyc}, eff_cog={eff_cog})"
             )
@@ -140,6 +166,58 @@ def evaluate_space(
             )
 
     return cyc_sum, cog_sum, fn_count
+
+
+def resolve_reported_source(raw_name: object, base_dir: Path, report_name: str) -> Path:
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ReportError(f"{report_name}: missing or empty 'name' source identity")
+    p = Path(raw_name)
+    return p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+
+
+def validate_reports(
+    json_files: list[Path],
+    expected_files: list[Path],
+    base_dir: Path,
+) -> tuple[list[str], int]:
+    """Validate all JSON reports against expected source identities.
+
+    Returns (complexity_violations, total_analyzed_functions).
+    Raises ReportError on any missing, duplicate, unexpected, or malformed report.
+    """
+    expected_set = {p.resolve() for p in expected_files}
+    seen_sources: set[Path] = set()
+    violations: list[str] = []
+    total_fns = 0
+
+    for jf in json_files:
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ReportError(f"{jf.name}: invalid JSON: {exc}") from exc
+
+        if not isinstance(data, dict) or data.get("kind") != "unit":
+            raise ReportError(f"{jf.name}: root space is not kind='unit'")
+
+        source_path = resolve_reported_source(data.get("name"), base_dir, jf.name)
+        if source_path in seen_sources:
+            raise ReportError(f"duplicate report for source file: {source_path}")
+        if source_path not in expected_set:
+            raise ReportError(f"unexpected report for non-target source file: {source_path}")
+        seen_sources.add(source_path)
+
+        _, _, fns = evaluate_space(data, str(source_path), violations, [])
+        total_fns += fns
+
+    missing = sorted(expected_set - seen_sources)
+    if missing:
+        missing_list = ", ".join(str(p) for p in missing)
+        raise ReportError(f"incomplete analysis: missing report(s) for: {missing_list}")
+
+    if total_fns == 0:
+        raise ReportError("rust-code-analysis reported 0 functions")
+
+    return violations, total_fns
 
 
 def main() -> int:
@@ -159,7 +237,7 @@ def main() -> int:
     # 1. Fail on any tree-sitter parse error.
     check_parse_errors(rca_bin, target_path, repo_root)
 
-    # 2. Generate JSON metrics report.
+    # 2. Generate JSON metrics report and validate 1:1 source coverage + metrics.
     with tempfile.TemporaryDirectory(prefix="voxd-rca-") as tmpdir:
         proc = subprocess.run(
             [rca_bin, "-m", "-O", "json", "-o", tmpdir, "-p", str(target_path)],
@@ -175,29 +253,10 @@ def main() -> int:
             return 2
 
         json_files = sorted(Path(tmpdir).rglob("*.json"))
-        if len(json_files) != len(expected_files):
-            sys.stderr.write(
-                f"ERROR: incomplete analysis: expected {len(expected_files)} JSON reports "
-                f"for .rs files, got {len(json_files)}\n"
-            )
-            return 2
-
-        violations: list[str] = []
-        total_fns = 0
-        for jf in json_files:
-            try:
-                data = json.loads(jf.read_text(encoding="utf-8"))
-                if not isinstance(data, dict) or data.get("kind") != "unit":
-                    raise ValueError(f"{jf.name}: root space is not kind='unit'")
-                src_name = str(data.get("name", jf.name))
-                _, _, fns = evaluate_space(data, src_name, violations, [])
-                total_fns += fns
-            except (json.JSONDecodeError, ValueError) as exc:
-                sys.stderr.write(f"ERROR: malformed rust-code-analysis report: {exc}\n")
-                return 2
-
-        if total_fns == 0:
-            sys.stderr.write("ERROR: rust-code-analysis reported 0 functions\n")
+        try:
+            violations, total_fns = validate_reports(json_files, expected_files, repo_root)
+        except ReportError as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
             return 2
 
         if violations:

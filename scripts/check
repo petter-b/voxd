@@ -20,22 +20,25 @@ require_cmd python3
 require_cmd rust-code-analysis-cli
 require_cmd deslop-please
 
-echo "==> [1/6] Format check (cargo fmt)"
+echo "==> [1/7] Format check (cargo fmt)"
 cargo fmt --all -- --check
 
-echo "==> [2/6] Strict Clippy (cargo clippy --locked --all-targets)"
+echo "==> [2/7] Strict Clippy (cargo clippy --locked --all-targets)"
 cargo clippy --locked --all-targets -- -D warnings
 
-echo "==> [3/6] Unit & integration tests (cargo test --locked --all-targets)"
+echo "==> [3/7] Unit & integration tests (cargo test --locked --all-targets)"
 cargo test --locked --all-targets
 
-echo "==> [4/6] Documentation tests (cargo test --locked --doc)"
+echo "==> [4/7] Documentation tests (cargo test --locked --doc)"
 cargo test --locked --doc
 
-echo "==> [5/6] Cyclomatic (<=10) & Cognitive (<=10) complexity (rust-code-analysis-cli)"
+echo "==> [5/7] Complexity gate self-tests (scripts/test_check_complexity.py)"
+python3 -m unittest "${REPO_ROOT}/scripts/test_check_complexity.py"
+
+echo "==> [6/7] Cyclomatic (<=10) & Cognitive (<=10) complexity (rust-code-analysis-cli)"
 python3 "${REPO_ROOT}/scripts/check-complexity.py" src
 
-echo "==> [6/6] Structural checks (deslop-please: module-cycle, tangle, field-leak, shallow-module)"
+echo "==> [7/7] Structural checks (deslop-please: module-cycle, tangle, field-leak, shallow-module)"
 deslop-please --lang rust
 
 echo "==> All quality gates PASSED."
