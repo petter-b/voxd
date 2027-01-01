@@ -30,12 +30,12 @@
       "matchUpdateTypes": [
         "patch"
       ],
-      "excludePackageNames": [
-        "ort",
-        "ndarray",
-        "tinyasr"
-      ],
-      "groupName": "cargo-non-major"
+      "groupName": "cargo-non-major",
+      "matchPackageNames": [
+        "!ort",
+        "!ndarray",
+        "!tinyasr"
+      ]
     },
     {
       "description": "Group non-breaking >=1.x Cargo minor updates (excluding inference engines)",
@@ -46,12 +46,12 @@
       "matchUpdateTypes": [
         "minor"
       ],
-      "excludePackageNames": [
-        "ort",
-        "ndarray",
-        "tinyasr"
-      ],
-      "groupName": "cargo-non-major"
+      "groupName": "cargo-non-major",
+      "matchPackageNames": [
+        "!ort",
+        "!ndarray",
+        "!tinyasr"
+      ]
     },
     {
       "description": "Group rand and rand_distr updates together",
