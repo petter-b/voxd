@@ -1,6 +1,66 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:best-practices",
+    ":approveMajorUpdates",
+    ":enableVulnerabilityAlerts"
+  ],
+  "minimumReleaseAge": "14 days",
+  "timezone": "Europe/Stockholm",
+  "schedule": [
+    "* 13-17 * * *"
+  ],
+  "prConcurrentLimit": 5,
+  "packageRules": [
+    {
+      "description": "Group non-major Cargo updates (excluding inference engines)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "lockFileMaintenance"
+      ],
+      "excludePackageNames": [
+        "ort",
+        "ndarray",
+        "tinyasr"
+      ],
+      "groupName": "cargo-non-major"
+    },
+    {
+      "description": "Group rand and rand_distr updates together",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "rand",
+        "rand_distr"
+      ],
+      "groupName": "rust-rand"
+    },
+    {
+      "description": "Group ort and ndarray updates together (ndarray major version is coupled to ort)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "ort",
+        "ndarray"
+      ],
+      "groupName": "rust-ort-ndarray"
+    },
+    {
+      "description": "Require Dependency Dashboard approval for 0.x minor (breaking) Cargo updates",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "dependencyDashboardApproval": true
+    }
   ]
 }
