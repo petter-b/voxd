@@ -1,0 +1,90 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    ":approveMajorUpdates",
+    ":enableVulnerabilityAlerts"
+  ],
+  "minimumReleaseAge": "14 days",
+  "timezone": "Europe/Stockholm",
+  "schedule": [
+    "* 13-17 * * *"
+  ],
+  "prConcurrentLimit": 5,
+  "packageRules": [
+    {
+      "description": "Do not pin Cargo versions with exact '=' in Cargo.toml (Cargo.lock pins exact versions)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "pin"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group non-breaking Cargo patch updates (excluding inference engines)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "excludePackageNames": [
+        "ort",
+        "ndarray",
+        "tinyasr"
+      ],
+      "groupName": "cargo-non-major"
+    },
+    {
+      "description": "Group non-breaking >=1.x Cargo minor updates (excluding inference engines)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "!/^0\\./",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "excludePackageNames": [
+        "ort",
+        "ndarray",
+        "tinyasr"
+      ],
+      "groupName": "cargo-non-major"
+    },
+    {
+      "description": "Group rand and rand_distr updates together",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "rand",
+        "rand_distr"
+      ],
+      "groupName": "rust-rand"
+    },
+    {
+      "description": "Group ort and ndarray updates together (ndarray major version is coupled to ort)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "ort",
+        "ndarray"
+      ],
+      "groupName": "rust-ort-ndarray"
+    },
+    {
+      "description": "Require Dependency Dashboard approval for 0.x minor (breaking) Cargo updates",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "dependencyDashboardApproval": true
+    }
+  ]
+}
