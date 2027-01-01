@@ -13,14 +13,38 @@
   "prConcurrentLimit": 5,
   "packageRules": [
     {
-      "description": "Group non-major Cargo updates (excluding inference engines)",
+      "description": "Do not pin Cargo versions with exact '=' in Cargo.toml (Cargo.lock pins exact versions)",
       "matchManagers": [
         "cargo"
       ],
       "matchUpdateTypes": [
-        "minor",
-        "patch",
-        "lockFileMaintenance"
+        "pin"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group non-breaking Cargo patch updates (excluding inference engines)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "excludePackageNames": [
+        "ort",
+        "ndarray",
+        "tinyasr"
+      ],
+      "groupName": "cargo-non-major"
+    },
+    {
+      "description": "Group non-breaking >=1.x Cargo minor updates (excluding inference engines)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "!/^0\\./",
+      "matchUpdateTypes": [
+        "minor"
       ],
       "excludePackageNames": [
         "ort",
