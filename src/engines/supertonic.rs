@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use ndarray::{Array, Array3};
+use futures_util::stream;
+use ndarray::{Array, Array3, Axis, Slice};
 use num_traits::ToPrimitive;
 use ort::session::Session;
 use ort::tensor::PrimitiveTensorElementType;
@@ -19,7 +20,7 @@ use crate::audio::{split_text_chunks, usize_to_f32};
 use crate::config::ThreadingConfig;
 use crate::engines::{
     MAX_CHUNK_SAMPLES, build_ort_session, check_mono_output, dim_to_usize, load_json, load_voices,
-    normalize_language, resolve_voice, stream_synthesis,
+    normalize_language, resolve_voice,
 };
 use crate::error::{VoxError, VoxResult};
 use crate::traits::{AudioChunk, AudioChunkStream, SynthesizeRequest, TtsEngine};
@@ -29,6 +30,15 @@ const AVAILABLE_LANGS: [&str; 31] = [
     "en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu",
     "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi",
 ];
+
+// First vocoder slice: 12 compressed latent frames (~840 ms at 44.1 kHz) for low TTFA.
+const VOCODER_FIRST_FRAMES: usize = 12;
+// Subsequent vocoder slices balance streaming latency against causal context re-computation.
+const VOCODER_CHUNK_FRAMES: usize = 48;
+// Exact causal left-context receptive field of Supertonic 3's AE decoder:
+// (7 - 1) + 6 * (1 + 2 + 4 + 1 + 2 + 4 + 1 + 1 + 1 + 1) + (3 - 1) = 116 AE frames,
+// which is ceil(116 / 6) = 20 compressed latent frames.
+const VOCODER_OVERLAP_FRAMES: usize = 20;
 
 #[derive(Debug, Clone, Deserialize)]
 struct SupertonicConfig {
@@ -92,6 +102,26 @@ struct ChunkSynthParams {
     speed: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VocoderWindow {
+    ctx_start: usize,
+    emit_start: usize,
+    emit_end: usize,
+}
+
+struct PendingVocode {
+    latent: Array3<f32>,
+    wav_len: usize,
+    next_frame: usize,
+}
+
+struct SupertonicStreamState {
+    sessions: Arc<Mutex<SupertonicSessions>>,
+    params: Arc<ChunkSynthParams>,
+    chunks: std::vec::IntoIter<Vec<i64>>,
+    pending: Option<PendingVocode>,
+}
+
 impl SupertonicOnnxEngine {
     /// Load Supertonic 3 ONNX models, config, unicode indexer, and voice styles from disk.
     ///
@@ -134,11 +164,11 @@ impl SupertonicOnnxEngine {
         })
     }
 
-    fn synthesize_chunk_sync(
+    fn denoise_chunk_sync(
         sessions: &mut SupertonicSessions,
         params: &ChunkSynthParams,
         text_ids: Vec<i64>,
-    ) -> VoxResult<Vec<f32>> {
+    ) -> VoxResult<(Array3<f32>, usize)> {
         let (text_ids_val, text_mask_val) = text_inputs(text_ids)?;
         let duration_sec = predict_duration(
             &mut sessions.dp,
@@ -164,11 +194,39 @@ impl SupertonicOnnxEngine {
             &text_mask_val,
             params.total_steps,
         )?;
-        run_vocoder(&mut sessions.vocoder, denoised, wav_len)
+        Ok((denoised, wav_len))
+    }
+
+    fn synthesize_first_vocode_sync(
+        sessions: &mut SupertonicSessions,
+        params: &ChunkSynthParams,
+        text_ids: Vec<i64>,
+    ) -> VoxResult<(Vec<f32>, Option<PendingVocode>)> {
+        let (denoised, wav_len) = Self::denoise_chunk_sync(sessions, params, text_ids)?;
+        let total_frames = denoised.dim().2;
+        let window = next_vocoder_window(0, total_frames)
+            .ok_or_else(|| VoxError::Internal("empty Supertonic latent".into()))?;
+        let samples = vocode_window(
+            &mut sessions.vocoder,
+            &denoised,
+            window,
+            params.cfg.chunk_size(),
+            wav_len,
+        )?;
+        let pending = (window.emit_end < total_frames).then_some(PendingVocode {
+            latent: denoised,
+            wav_len,
+            next_frame: window.emit_end,
+        });
+        Ok((samples, pending))
     }
 }
 
 impl SupertonicConfig {
+    fn chunk_size(&self) -> usize {
+        self.ae.base_chunk_size * self.ttl.chunk_compress_factor
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             crate::audio::SPEECH_SAMPLE_RATES.contains(&self.ae.sample_rate),
@@ -382,7 +440,64 @@ fn run_denoise_step(
     Ok(denoised)
 }
 
-fn run_vocoder(vocoder: &mut Session, xt: Array3<f32>, wav_len: usize) -> VoxResult<Vec<f32>> {
+fn next_vocoder_window(emit_start: usize, total_frames: usize) -> Option<VocoderWindow> {
+    if emit_start >= total_frames {
+        return None;
+    }
+    let emit_end = if emit_start == 0 {
+        total_frames.min(VOCODER_FIRST_FRAMES)
+    } else {
+        let target = emit_start.saturating_add(VOCODER_CHUNK_FRAMES);
+        if total_frames <= target.saturating_add(VOCODER_OVERLAP_FRAMES) {
+            total_frames
+        } else {
+            target
+        }
+    };
+    Some(VocoderWindow {
+        ctx_start: emit_start.saturating_sub(VOCODER_OVERLAP_FRAMES),
+        emit_start,
+        emit_end,
+    })
+}
+
+fn vocode_window_with<F>(
+    latent: &Array3<f32>,
+    window: VocoderWindow,
+    chunk_size: usize,
+    wav_len: usize,
+    mut run: F,
+) -> VoxResult<Vec<f32>>
+where
+    F: FnMut(Array3<f32>) -> VoxResult<Vec<f32>>,
+{
+    let slice = latent
+        .slice_axis(Axis(2), Slice::from(window.ctx_start..window.emit_end))
+        .to_owned();
+    let wav = run(slice)?;
+    let skip = (window.emit_start - window.ctx_start).saturating_mul(chunk_size);
+    let emitted_so_far = window.emit_start.saturating_mul(chunk_size);
+    let target_end = window.emit_end.saturating_mul(chunk_size).min(wav_len);
+    let take = target_end.saturating_sub(emitted_so_far);
+    let end = skip.saturating_add(take);
+    wav.get(skip..end)
+        .map(<[f32]>::to_vec)
+        .ok_or_else(|| VoxError::Internal("supertonic vocoder returned too few samples".into()))
+}
+
+fn vocode_window(
+    vocoder: &mut Session,
+    latent: &Array3<f32>,
+    window: VocoderWindow,
+    chunk_size: usize,
+    wav_len: usize,
+) -> VoxResult<Vec<f32>> {
+    vocode_window_with(latent, window, chunk_size, wav_len, |slice| {
+        run_vocoder_raw(vocoder, slice)
+    })
+}
+
+fn run_vocoder_raw(vocoder: &mut Session, xt: Array3<f32>) -> VoxResult<Vec<f32>> {
     let final_latent_val = to_ort_value(xt, "final_latent")?;
     let voc_out = vocoder
         .run(ort::inputs! { "latent" => &final_latent_val })
@@ -394,7 +509,7 @@ fn run_vocoder(vocoder: &mut Session, xt: Array3<f32>, wav_len: usize) -> VoxRes
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("supertonic wav extract: {e}")))?;
     check_mono_output(shape, wav_slice)?;
-    Ok(wav_slice.iter().take(wav_len).copied().collect())
+    Ok(wav_slice.to_vec())
 }
 
 fn extract_array3(shape: &[i64], data: &[f32], label: &str) -> VoxResult<Array3<f32>> {
@@ -442,23 +557,83 @@ impl TtsEngine for SupertonicOnnxEngine {
             .into_iter()
             .map(|text| encode_text_ids(&text, lang, &self.indexer))
             .collect::<VoxResult<Vec<_>>>()?;
-        let params = ChunkSynthParams {
+        let params = Arc::new(ChunkSynthParams {
             cfg: self.cfg.clone(),
             style: style.clone(),
             total_steps: self.total_steps,
             speed: req.speed,
+        });
+        let state = SupertonicStreamState {
+            sessions: Arc::clone(&self.sessions),
+            params,
+            chunks: chunks.into_iter(),
+            pending: None,
         };
-        Ok(stream_synthesis(
-            Arc::clone(&self.sessions),
-            chunks,
-            move |sessions, ids| {
-                Ok(AudioChunk {
-                    samples: Self::synthesize_chunk_sync(sessions, &params, ids)?,
-                    sample_rate: params.cfg.ae.sample_rate,
-                })
-            },
-        ))
+        Ok(Box::pin(stream::try_unfold(state, next_stream_chunk)))
     }
+}
+
+async fn next_stream_chunk(
+    mut state: SupertonicStreamState,
+) -> VoxResult<Option<(AudioChunk, SupertonicStreamState)>> {
+    let sample_rate = state.params.cfg.ae.sample_rate;
+    let samples = if let Some(pending) = state.pending.take() {
+        let (samples, next_pending) = run_pending_vocode(&state, pending).await?;
+        state.pending = next_pending;
+        samples
+    } else {
+        let Some(text_ids) = state.chunks.next() else {
+            return Ok(None);
+        };
+        let (samples, next_pending) = run_initial_chunk(&state, text_ids).await?;
+        state.pending = next_pending;
+        samples
+    };
+    Ok(Some((
+        AudioChunk {
+            samples,
+            sample_rate,
+        },
+        state,
+    )))
+}
+
+async fn run_pending_vocode(
+    state: &SupertonicStreamState,
+    mut pending: PendingVocode,
+) -> VoxResult<(Vec<f32>, Option<PendingVocode>)> {
+    let total_frames = pending.latent.dim().2;
+    let window = next_vocoder_window(pending.next_frame, total_frames)
+        .ok_or_else(|| VoxError::Internal("invalid Supertonic vocoder window".into()))?;
+    let chunk_size = state.params.cfg.chunk_size();
+    let mut guard = Arc::clone(&state.sessions).lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let samples = vocode_window(
+            &mut guard.vocoder,
+            &pending.latent,
+            window,
+            chunk_size,
+            pending.wav_len,
+        )?;
+        pending.next_frame = window.emit_end;
+        let next = (pending.next_frame < total_frames).then_some(pending);
+        Ok::<_, VoxError>((samples, next))
+    })
+    .await
+    .map_err(|e| VoxError::Internal(format!("Supertonic vocoder task failed: {e}")))?
+}
+
+async fn run_initial_chunk(
+    state: &SupertonicStreamState,
+    text_ids: Vec<i64>,
+) -> VoxResult<(Vec<f32>, Option<PendingVocode>)> {
+    let params = Arc::clone(&state.params);
+    let mut guard = Arc::clone(&state.sessions).lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        SupertonicOnnxEngine::synthesize_first_vocode_sync(&mut guard, &params, text_ids)
+    })
+    .await
+    .map_err(|e| VoxError::Internal(format!("Supertonic synthesis task failed: {e}")))?
 }
 
 fn tensor_from_json(t: StyleTensorJson, expected: [usize; 3]) -> Result<Array3<f32>> {
@@ -549,6 +724,163 @@ mod tests {
         for seconds in [f32::NAN, f32::INFINITY, -1.0, f32::MAX] {
             assert!(duration_to_samples(seconds, 44_100).is_err());
         }
+        Ok(())
+    }
+
+    fn collect_windows(total_frames: usize) -> Vec<VocoderWindow> {
+        let mut windows = Vec::new();
+        let mut cursor = 0;
+        while let Some(window) = next_vocoder_window(cursor, total_frames) {
+            windows.push(window);
+            cursor = window.emit_end;
+        }
+        windows
+    }
+
+    #[test]
+    fn vocoder_windows_flush_first_slice_and_absorb_short_tails() {
+        assert_eq!(
+            collect_windows(10),
+            vec![VocoderWindow {
+                ctx_start: 0,
+                emit_start: 0,
+                emit_end: 10,
+            }]
+        );
+        assert_eq!(
+            collect_windows(64),
+            vec![
+                VocoderWindow {
+                    ctx_start: 0,
+                    emit_start: 0,
+                    emit_end: 12,
+                },
+                VocoderWindow {
+                    ctx_start: 0,
+                    emit_start: 12,
+                    emit_end: 64,
+                },
+            ]
+        );
+        assert_eq!(
+            collect_windows(144),
+            vec![
+                VocoderWindow {
+                    ctx_start: 0,
+                    emit_start: 0,
+                    emit_end: 12,
+                },
+                VocoderWindow {
+                    ctx_start: 0,
+                    emit_start: 12,
+                    emit_end: 60,
+                },
+                VocoderWindow {
+                    ctx_start: 40,
+                    emit_start: 60,
+                    emit_end: 108,
+                },
+                VocoderWindow {
+                    ctx_start: 88,
+                    emit_start: 108,
+                    emit_end: 144,
+                },
+            ]
+        );
+    }
+
+    // Strictly causal multi-tap vocoder whose receptive field spans VOCODER_OVERLAP_FRAMES.
+    fn synthetic_causal_vocode(latent: &Array3<f32>, chunk_size: usize) -> Vec<f32> {
+        const TAPS: [(usize, f32); 4] = [(0, 0.5), (1, 0.25), (5, 0.15), (19, 0.1)];
+        let frames = latent.dim().2;
+        let mut out = Vec::with_capacity(frames * chunk_size);
+        for t in 0..frames {
+            let mut acc = 0.0_f32;
+            for (lag, weight) in TAPS {
+                if let Some(src) = t.checked_sub(lag) {
+                    acc += weight * latent.get((0, 0, src)).copied().unwrap_or_default();
+                }
+            }
+            for s_idx in 0..chunk_size {
+                let ramp = usize_to_f32(s_idx) / usize_to_f32(chunk_size.max(1));
+                out.push(acc + ramp * 0.01);
+            }
+        }
+        out
+    }
+
+    fn test_latent(frames: usize) -> Array3<f32> {
+        Array3::from_shape_fn((1, 2, frames), |(_, c, t)| {
+            (usize_to_f32(t) * 0.37 + usize_to_f32(c) * 0.7).sin()
+        })
+    }
+
+    #[test]
+    fn causal_chunked_vocoding_matches_full_pass_without_seam() -> Result<()> {
+        let chunk_size = 16;
+        for (frames, trim, expected_chunks) in [(8, 3, 1), (64, 5, 2), (144, 7, 4)] {
+            let wav_len = frames * chunk_size - trim;
+            let latent = test_latent(frames);
+            let full: Vec<f32> = synthetic_causal_vocode(&latent, chunk_size)
+                .into_iter()
+                .take(wav_len)
+                .collect();
+            let windows = collect_windows(frames);
+            assert_eq!(windows.len(), expected_chunks);
+
+            let mut streamed = Vec::with_capacity(wav_len);
+            for (idx, window) in windows.into_iter().enumerate() {
+                let piece = vocode_window_with(&latent, window, chunk_size, wav_len, |slice| {
+                    Ok(synthetic_causal_vocode(&slice, chunk_size))
+                })?;
+                if idx == 0 {
+                    assert_eq!(
+                        piece.len(),
+                        (VOCODER_FIRST_FRAMES * chunk_size).min(wav_len)
+                    );
+                }
+                streamed.extend_from_slice(&piece);
+            }
+            assert_eq!(streamed.len(), wav_len);
+            let max_err = streamed
+                .iter()
+                .zip(&full)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-6,
+                "seam mismatch for {frames} frames: {max_err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitting_causal_overlap_creates_detectable_seam_error() -> Result<()> {
+        let chunk_size = 16;
+        let frames = 64;
+        let wav_len = frames * chunk_size;
+        let latent = test_latent(frames);
+        let full = synthetic_causal_vocode(&latent, chunk_size);
+        let no_overlap = VocoderWindow {
+            ctx_start: VOCODER_FIRST_FRAMES,
+            emit_start: VOCODER_FIRST_FRAMES,
+            emit_end: frames,
+        };
+        let second = vocode_window_with(&latent, no_overlap, chunk_size, wav_len, |slice| {
+            Ok(synthetic_causal_vocode(&slice, chunk_size))
+        })?;
+        let seam_start = VOCODER_FIRST_FRAMES * chunk_size;
+        let expected_tail = full.get(seam_start..).unwrap_or_default();
+        let max_err = second
+            .iter()
+            .zip(expected_tail)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err > 0.01,
+            "expected seam error without overlap: {max_err}"
+        );
         Ok(())
     }
 }

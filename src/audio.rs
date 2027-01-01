@@ -178,7 +178,14 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
     out
 }
 
+// Smaller first-chunk budget so multi-sentence replies start speaking sooner.
+const FIRST_CHUNK_MAX_CHARS: usize = 80;
+
 /// Split long text into natural sentence chunks for low-TTFA streaming TTS.
+///
+/// Uses a smaller budget for the first chunk (splitting long opening sentences at
+/// clause punctuation when possible) so playback begins sooner, then uses
+/// `max_chars` for subsequent chunks.
 #[must_use]
 pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
@@ -194,11 +201,7 @@ pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
         if seg.is_empty() {
             continue;
         }
-        if seg.chars().count() > limit {
-            append_oversized_segment(&mut chunks, &mut current, seg, limit);
-        } else {
-            append_piece(&mut chunks, &mut current, seg, limit);
-        }
+        append_segment(&mut chunks, &mut current, seg, limit);
     }
 
     if !current.is_empty() {
@@ -207,16 +210,66 @@ pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+fn active_chunk_limit(chunks: &[String], limit: usize) -> usize {
+    if chunks.is_empty() {
+        limit.min(FIRST_CHUNK_MAX_CHARS)
+    } else {
+        limit
+    }
+}
+
+fn append_segment(chunks: &mut Vec<String>, current: &mut String, segment: &str, limit: usize) {
+    let seg_len = segment.chars().count();
+    let cur_limit = active_chunk_limit(chunks, limit);
+    if !current.is_empty() && current.chars().count() + seg_len + 1 > cur_limit {
+        chunks.push(std::mem::take(current));
+    }
+    let next_limit = active_chunk_limit(chunks, limit);
+    if seg_len > next_limit {
+        append_oversized_segment(chunks, current, segment, limit);
+    } else {
+        append_piece(chunks, current, segment, next_limit);
+    }
+}
+
 fn append_oversized_segment(
     chunks: &mut Vec<String>,
     current: &mut String,
     segment: &str,
     limit: usize,
 ) {
-    for word in segment.split_whitespace() {
+    for clause in segment.split_inclusive([',', ';', ':']) {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let clause_len = clause.chars().count();
+        let cur_limit = active_chunk_limit(chunks, limit);
+        if !current.is_empty() && current.chars().count() + clause_len + 1 > cur_limit {
+            chunks.push(std::mem::take(current));
+        }
+        let next_limit = active_chunk_limit(chunks, limit);
+        if clause_len > next_limit {
+            append_oversized_words(chunks, current, clause, limit);
+        } else {
+            append_piece(chunks, current, clause, next_limit);
+        }
+    }
+}
+
+fn append_oversized_words(
+    chunks: &mut Vec<String>,
+    current: &mut String,
+    text: &str,
+    limit: usize,
+) {
+    for word in text.split_whitespace() {
+        let cur_limit = active_chunk_limit(chunks, limit);
         let chars: Vec<_> = word.chars().collect();
-        for part in chars.chunks(limit) {
-            append_piece(chunks, current, &part.iter().collect::<String>(), limit);
+        for part in chars.chunks(cur_limit) {
+            let piece: String = part.iter().collect();
+            let piece_limit = active_chunk_limit(chunks, limit);
+            append_piece(chunks, current, &piece, piece_limit);
         }
     }
 }
@@ -282,5 +335,43 @@ mod tests {
     fn splits_sentences_for_streaming() {
         let chunks = split_text_chunks("Hello world. How are you today? Great!", 20);
         assert_eq!(chunks, vec!["Hello world.", "How are you today?", "Great!"]);
+    }
+
+    #[test]
+    fn flushes_first_sentence_early_then_uses_full_budget() {
+        let text = "I checked the cluster status. \
+            All three nodes are healthy and the speech deployment is running smoothly on the latest image. \
+            Let me know if you want to inspect the logs.";
+        let chunks = split_text_chunks(text, 260);
+        assert_eq!(
+            chunks,
+            vec![
+                "I checked the cluster status.",
+                "All three nodes are healthy and the speech deployment is running smoothly on the latest image. Let me know if you want to inspect the logs.",
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_long_opening_sentence_at_clause_boundary() {
+        let text = "The weather in Stockholm today is mostly sunny with light winds, \
+            and temperatures will reach eighteen degrees in the afternoon before cooling down tonight.";
+        let chunks = split_text_chunks(text, 260);
+        assert_eq!(
+            chunks,
+            vec![
+                "The weather in Stockholm today is mostly sunny with light winds,",
+                "and temperatures will reach eighteen degrees in the afternoon before cooling down tonight.",
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_long_opening_without_punctuation_at_word_boundary() {
+        let text = "This single unpunctuated opening sentence keeps going past eighty characters so streaming still flushes an initial chunk quickly before the rest";
+        let chunks = split_text_chunks(text, 260);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.first().is_some_and(|c| c.chars().count() <= 80));
+        assert_eq!(chunks.join(" "), text);
     }
 }
