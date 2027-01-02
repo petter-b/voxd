@@ -13,6 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use flate2::read::MultiGzDecoder;
 use futures_util::stream;
+use ort::environment::GlobalThreadPoolOptions;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use serde::de::DeserializeOwned;
@@ -209,6 +210,29 @@ where
     ))
 }
 
+/// Configure a shared, non-spinning ONNX Runtime global thread pool before loading sessions.
+///
+/// Prevents multiple ONNX sessions from spawning competing spin-waiting thread pools that
+/// exhaust container CFS CPU quotas. Returns `Ok(false)` if the environment was already
+/// initialized earlier in the process.
+///
+/// # Errors
+/// Returns an error if ONNX Runtime fails to configure or commit the global thread pool.
+pub fn init_ort_environment(threading: &ThreadingConfig) -> Result<bool> {
+    let pool = GlobalThreadPoolOptions::default()
+        .with_intra_threads(threading.intra_op_threads.max(1))
+        .context("failed setting ORT global intra_op threads")?
+        .with_inter_threads(threading.inter_op_threads.max(1))
+        .context("failed setting ORT global inter_op threads")?
+        .with_spin_control(false)
+        .context("failed disabling ORT global thread pool spinning")?;
+    ort::init()
+        .with_name("voxd")
+        .with_global_thread_pool(pool)
+        .commit()
+        .context("failed initializing ORT global environment")
+}
+
 /// Build an ONNX Runtime session with explicit CPU thread limits so 2–4 core nodes never thrash.
 ///
 /// # Errors
@@ -222,7 +246,11 @@ pub fn build_ort_session(path: impl AsRef<Path>, threading: &ThreadingConfig) ->
         .with_intra_threads(threading.intra_op_threads.max(1))
         .context("failed setting ORT intra_op threads")?
         .with_inter_threads(threading.inter_op_threads.max(1))
-        .context("failed setting ORT inter_op threads")?;
+        .context("failed setting ORT inter_op threads")?
+        .with_intra_op_spinning(false)
+        .context("failed disabling ORT intra_op spinning")?
+        .with_inter_op_spinning(false)
+        .context("failed disabling ORT inter_op spinning")?;
     if is_gzip(&path) {
         builder.commit_from_memory(&read_model_file(&path, MODEL_BYTES)?)
     } else {
@@ -275,7 +303,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("model.onnx");
         write_gzip(&path.with_added_extension("gz"), identity)?;
-        let session = build_ort_session(&path, &ThreadingConfig::default())?;
+        let threading = ThreadingConfig::default();
+        let _ = init_ort_environment(&threading)?;
+        let session = build_ort_session(&path, &threading)?;
         assert_eq!(session.outputs.len(), 1);
         Ok(())
     }
