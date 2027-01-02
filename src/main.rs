@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
         .parse()
         .with_context(|| format!("invalid bind address '{bind_str}'"))?;
 
+    voxd::engines::init_ort_environment(&cfg.threading)?;
     let registry = EngineRegistry::from_config(&cfg)?;
     let auth = cli
         .api_key
