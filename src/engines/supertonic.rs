@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -122,6 +123,12 @@ struct SupertonicStreamState {
     pending: Option<PendingVocode>,
 }
 
+struct DenoiseTimings {
+    dp: Duration,
+    text_enc: Duration,
+    denoise: Duration,
+}
+
 impl SupertonicOnnxEngine {
     /// Load Supertonic 3 ONNX models, config, unicode indexer, and voice styles from disk.
     ///
@@ -168,8 +175,9 @@ impl SupertonicOnnxEngine {
         sessions: &mut SupertonicSessions,
         params: &ChunkSynthParams,
         text_ids: Vec<i64>,
-    ) -> VoxResult<(Array3<f32>, usize)> {
+    ) -> VoxResult<(Array3<f32>, usize, DenoiseTimings)> {
         let (text_ids_val, text_mask_val) = text_inputs(text_ids)?;
+        let t_dp = Instant::now();
         let duration_sec = predict_duration(
             &mut sessions.dp,
             &text_ids_val,
@@ -177,6 +185,9 @@ impl SupertonicOnnxEngine {
             &params.style.dp,
             params.speed,
         )?;
+        let dp = t_dp.elapsed();
+
+        let t_enc = Instant::now();
         let style_ttl_val = to_ort_value(params.style.ttl.clone(), "style_ttl")?;
         let text_emb_val = encode_text_embeddings(
             &mut sessions.text_enc,
@@ -184,7 +195,10 @@ impl SupertonicOnnxEngine {
             &style_ttl_val,
             &text_mask_val,
         )?;
+        let text_enc = t_enc.elapsed();
+
         let wav_len = duration_to_samples(duration_sec, params.cfg.ae.sample_rate)?;
+        let t_den = Instant::now();
         let denoised = denoise_latent(
             &mut sessions.vector_est,
             &params.cfg,
@@ -194,7 +208,17 @@ impl SupertonicOnnxEngine {
             &text_mask_val,
             params.total_steps,
         )?;
-        Ok((denoised, wav_len))
+        let denoise = t_den.elapsed();
+
+        Ok((
+            denoised,
+            wav_len,
+            DenoiseTimings {
+                dp,
+                text_enc,
+                denoise,
+            },
+        ))
     }
 
     fn synthesize_first_vocode_sync(
@@ -202,10 +226,12 @@ impl SupertonicOnnxEngine {
         params: &ChunkSynthParams,
         text_ids: Vec<i64>,
     ) -> VoxResult<(Vec<f32>, Option<PendingVocode>)> {
-        let (denoised, wav_len) = Self::denoise_chunk_sync(sessions, params, text_ids)?;
+        let text_tokens = text_ids.len();
+        let (denoised, wav_len, timings) = Self::denoise_chunk_sync(sessions, params, text_ids)?;
         let total_frames = denoised.dim().2;
         let window = next_vocoder_window(0, total_frames)
             .ok_or_else(|| VoxError::Internal("empty Supertonic latent".into()))?;
+        let t_voc = Instant::now();
         let samples = vocode_window(
             &mut sessions.vocoder,
             &denoised,
@@ -213,6 +239,18 @@ impl SupertonicOnnxEngine {
             params.cfg.chunk_size(),
             wav_len,
         )?;
+        let vocode_first_ms = t_voc.elapsed().as_millis();
+        info!(
+            text_tokens,
+            frames = total_frames,
+            first_frames = window.emit_end,
+            steps = params.total_steps,
+            dp_ms = timings.dp.as_millis(),
+            text_enc_ms = timings.text_enc.as_millis(),
+            denoise_ms = timings.denoise.as_millis(),
+            vocode_first_ms,
+            "supertonic first chunk synthesized"
+        );
         let pending = (window.emit_end < total_frames).then_some(PendingVocode {
             latent: denoised,
             wav_len,
@@ -343,21 +381,21 @@ fn encode_text_embeddings(
     style_ttl_val: &ort::value::DynValue,
     text_mask_val: &ort::value::DynValue,
 ) -> VoxResult<ort::value::DynValue> {
-    let enc_out = text_enc
+    let mut enc_out = text_enc
         .run(ort::inputs! {
             "text_ids" => text_ids_val,
             "style_ttl" => style_ttl_val,
             "text_mask" => text_mask_val,
         })
         .map_err(|e| VoxError::Internal(format!("supertonic text_enc run: {e}")))?;
-    let emb_tensor = enc_out.get("text_emb").ok_or_else(|| {
+    let emb_tensor = enc_out.remove("text_emb").ok_or_else(|| {
         VoxError::Internal("supertonic text_enc missing 'text_emb' output".into())
     })?;
     let (shape, data) = emb_tensor
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("supertonic text_emb extract: {e}")))?;
-    let arr = extract_array3(shape, data, "text_emb")?;
-    to_ort_value(arr, "text_emb")
+    let _dims = validate_array3_shape(shape, data, "text_emb")?;
+    Ok(emb_tensor)
 }
 
 fn denoise_latent(
@@ -378,10 +416,14 @@ fn denoise_latent(
             "oversized Supertonic latent tensor".into(),
         ));
     }
+    let expected_shape = (1, latent_dim, latent_len);
     let mut rng = rand::rng();
     let normal = Normal::new(0.0_f32, 1.0_f32)
         .map_err(|e| VoxError::Internal(format!("normal dist: {e}")))?;
-    let mut xt = Array3::from_shape_fn((1, latent_dim, latent_len), |_| normal.sample(&mut rng));
+    let mut xt_val = to_ort_value(
+        Array3::from_shape_fn(expected_shape, |_| normal.sample(&mut rng)),
+        "noisy_latent",
+    )?;
     let latent_mask_val = to_ort_value(Array3::<f32>::ones((1, 1, latent_len)), "latent_mask")?;
     let total_step_val =
         to_ort_value(Array::from_elem(1, usize_to_f32(total_steps)), "total_step")?;
@@ -394,9 +436,12 @@ fn denoise_latent(
         total_step: &total_step_val,
     };
     for step in 0..total_steps {
-        xt = run_denoise_step(vector_est, xt, step, &ctx)?;
+        xt_val = run_denoise_step(vector_est, &xt_val, expected_shape, step, &ctx)?;
     }
-    Ok(xt)
+    let (shape, data) = xt_val
+        .try_extract_tensor::<f32>()
+        .map_err(|e| VoxError::Internal(format!("supertonic denoised extract: {e}")))?;
+    extract_array3(shape, data, "denoised_latent")
 }
 
 struct DenoiseContext<'a> {
@@ -409,16 +454,15 @@ struct DenoiseContext<'a> {
 
 fn run_denoise_step(
     vector_est: &mut Session,
-    xt: Array3<f32>,
+    xt_val: &DynValue,
+    expected_shape: (usize, usize, usize),
     step: usize,
     ctx: &DenoiseContext<'_>,
-) -> VoxResult<Array3<f32>> {
-    let expected_shape = xt.dim();
-    let xt_val = to_ort_value(xt, "noisy_latent")?;
+) -> VoxResult<DynValue> {
     let cur_step_val = to_ort_value(Array::from_elem(1, usize_to_f32(step)), "current_step")?;
-    let est_out = vector_est
+    let mut est_out = vector_est
         .run(ort::inputs! {
-            "noisy_latent" => &xt_val,
+            "noisy_latent" => xt_val,
             "text_emb" => ctx.text_emb,
             "style_ttl" => ctx.style_ttl,
             "latent_mask" => ctx.latent_mask,
@@ -427,17 +471,17 @@ fn run_denoise_step(
             "total_step" => ctx.total_step,
         })
         .map_err(|e| VoxError::Internal(format!("supertonic vector_est run: {e}")))?;
-    let den_tensor = est_out.get("denoised_latent").ok_or_else(|| {
+    let den_tensor = est_out.remove("denoised_latent").ok_or_else(|| {
         VoxError::Internal("supertonic vector_est missing 'denoised_latent' output".into())
     })?;
     let (shape, data) = den_tensor
         .try_extract_tensor::<f32>()
         .map_err(|e| VoxError::Internal(format!("supertonic denoised extract: {e}")))?;
-    let denoised = extract_array3(shape, data, "denoised_latent")?;
-    if denoised.dim() != expected_shape {
+    let dims = validate_array3_shape(shape, data, "denoised_latent")?;
+    if dims != expected_shape {
         return Err(VoxError::Internal("Supertonic latent shape changed".into()));
     }
-    Ok(denoised)
+    Ok(den_tensor)
 }
 
 fn next_vocoder_window(emit_start: usize, total_frames: usize) -> Option<VocoderWindow> {
@@ -512,7 +556,11 @@ fn run_vocoder_raw(vocoder: &mut Session, xt: Array3<f32>) -> VoxResult<Vec<f32>
     Ok(wav_slice.to_vec())
 }
 
-fn extract_array3(shape: &[i64], data: &[f32], label: &str) -> VoxResult<Array3<f32>> {
+fn validate_array3_shape(
+    shape: &[i64],
+    data: &[f32],
+    label: &str,
+) -> VoxResult<(usize, usize, usize)> {
     let &[1, d1, d2] = shape else {
         return Err(VoxError::Internal(format!(
             "expected 3D {label} tensor, got shape {shape:?}"
@@ -521,7 +569,11 @@ fn extract_array3(shape: &[i64], data: &[f32], label: &str) -> VoxResult<Array3<
     if data.is_empty() {
         return Err(VoxError::Internal(format!("empty {label} tensor")));
     }
-    let dims = (1, dim_to_usize(d1, label)?, dim_to_usize(d2, label)?);
+    Ok((1, dim_to_usize(d1, label)?, dim_to_usize(d2, label)?))
+}
+
+fn extract_array3(shape: &[i64], data: &[f32], label: &str) -> VoxResult<Array3<f32>> {
+    let dims = validate_array3_shape(shape, data, label)?;
     Array3::from_shape_vec(dims, data.to_vec())
         .map_err(|e| VoxError::Internal(format!("{label} shape: {e}")))
 }
