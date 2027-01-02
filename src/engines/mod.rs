@@ -220,17 +220,37 @@ where
 /// Returns an error if ONNX Runtime fails to configure or commit the global thread pool.
 pub fn init_ort_environment(threading: &ThreadingConfig) -> Result<bool> {
     let pool = GlobalThreadPoolOptions::default()
-        .with_intra_threads(threading.intra_op_threads.max(1))
-        .context("failed setting ORT global intra_op threads")?
-        .with_inter_threads(threading.inter_op_threads.max(1))
-        .context("failed setting ORT global inter_op threads")?
-        .with_spin_control(false)
-        .context("failed disabling ORT global thread pool spinning")?;
+        .with_intra_threads(threading.intra_op_threads.max(1))?
+        .with_inter_threads(threading.inter_op_threads.max(1))?
+        .with_spin_control(false)?
+        .with_flush_to_zero()?;
     ort::init()
         .with_name("voxd")
         .with_global_thread_pool(pool)
         .commit()
         .context("failed initializing ORT global environment")
+}
+
+fn configure_ort_threading(
+    builder: ort::session::builder::SessionBuilder,
+    threading: &ThreadingConfig,
+) -> ort::Result<ort::session::builder::SessionBuilder> {
+    builder
+        .with_parallel_execution(threading.inter_op_threads > 1)?
+        .with_intra_threads(threading.intra_op_threads.max(1))?
+        .with_inter_threads(threading.inter_op_threads.max(1))?
+        .with_intra_op_spinning(false)?
+        .with_inter_op_spinning(false)
+}
+
+fn configure_ort_builder(
+    threading: &ThreadingConfig,
+) -> Result<ort::session::builder::SessionBuilder> {
+    let builder = Session::builder()?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_denormal_as_zero()?
+        .with_approximate_gelu()?;
+    configure_ort_threading(builder, threading).context("failed configuring ORT session")
 }
 
 /// Build an ONNX Runtime session with explicit CPU thread limits so 2–4 core nodes never thrash.
@@ -239,18 +259,7 @@ pub fn init_ort_environment(threading: &ThreadingConfig) -> Result<bool> {
 /// Returns an error if ONNX Runtime fails to initialize or load the model file.
 pub fn build_ort_session(path: impl AsRef<Path>, threading: &ThreadingConfig) -> Result<Session> {
     let path = model_path(path.as_ref())?;
-    let builder = Session::builder()
-        .context("failed creating ORT session builder")?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .context("failed setting ORT optimization level")?
-        .with_intra_threads(threading.intra_op_threads.max(1))
-        .context("failed setting ORT intra_op threads")?
-        .with_inter_threads(threading.inter_op_threads.max(1))
-        .context("failed setting ORT inter_op threads")?
-        .with_intra_op_spinning(false)
-        .context("failed disabling ORT intra_op spinning")?
-        .with_inter_op_spinning(false)
-        .context("failed disabling ORT inter_op spinning")?;
+    let builder = configure_ort_builder(threading)?;
     if is_gzip(&path) {
         builder.commit_from_memory(&read_model_file(&path, MODEL_BYTES)?)
     } else {
