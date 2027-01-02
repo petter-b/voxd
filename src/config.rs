@@ -65,6 +65,8 @@ pub struct ThreadingConfig {
     pub inter_op_threads: usize,
     #[serde(default = "default_intra_op_threads")]
     pub tinyasr_threads: usize,
+    #[serde(default = "default_ort_spin_control")]
+    pub ort_spin_control: bool,
 }
 
 impl Default for ThreadingConfig {
@@ -73,6 +75,7 @@ impl Default for ThreadingConfig {
             intra_op_threads: default_intra_op_threads(),
             inter_op_threads: default_inter_op_threads(),
             tinyasr_threads: default_intra_op_threads(),
+            ort_spin_control: default_ort_spin_control(),
         }
     }
 }
@@ -83,6 +86,10 @@ fn default_intra_op_threads() -> usize {
 
 fn default_inter_op_threads() -> usize {
     1
+}
+
+fn default_ort_spin_control() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
