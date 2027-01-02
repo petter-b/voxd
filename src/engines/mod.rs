@@ -222,7 +222,7 @@ pub fn init_ort_environment(threading: &ThreadingConfig) -> Result<bool> {
     let pool = GlobalThreadPoolOptions::default()
         .with_intra_threads(threading.intra_op_threads.max(1))?
         .with_inter_threads(threading.inter_op_threads.max(1))?
-        .with_spin_control(false)?
+        .with_spin_control(threading.ort_spin_control)?
         .with_flush_to_zero()?;
     ort::init()
         .with_name("voxd")
@@ -239,8 +239,8 @@ fn configure_ort_threading(
         .with_parallel_execution(threading.inter_op_threads > 1)?
         .with_intra_threads(threading.intra_op_threads.max(1))?
         .with_inter_threads(threading.inter_op_threads.max(1))?
-        .with_intra_op_spinning(false)?
-        .with_inter_op_spinning(false)
+        .with_intra_op_spinning(threading.ort_spin_control)?
+        .with_inter_op_spinning(threading.ort_spin_control)
 }
 
 fn configure_ort_builder(
